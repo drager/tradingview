@@ -29,7 +29,6 @@ either = { version = "1", features = ["serde"]}
 log = "0.4"
 rand = "0.10"
 libreauth = "0.18"
-env_logger = "0.11"
 async-stream = "0.3"
 # Only used to pin the ring crypto provider when the `rustls` feature is on:
 # feature unification can leave rustls with both `ring` and `aws-lc-rs`
@@ -43,6 +42,7 @@ rustls = { version = "0.23", optional = true, default-features = false, features
 ] }
 
 [dev-dependencies]
+env_logger = "0.11"
 httpmock = "0.9"
 
 [features]

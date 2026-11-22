@@ -60,11 +60,30 @@ pub(crate) fn ensure_crypto_provider() {
 #[cfg(not(feature = "rustls"))]
 pub(crate) fn ensure_crypto_provider() {}
 
-/// Extract the last price from a `qsd`/`qdm` packet.
+/// The quote fields last seen for one symbol on a connection.
 ///
-/// Returns `None` for non-quote packets, error packets, and deltas without
-/// both `lp` (last price) and `ch` (change).
-fn parse_last_price(packet: TradingViewPacket) -> Option<TradingViewLastPrice> {
+/// TradingView only sends the fields that changed, so each update is merged
+/// into this. A closed market's snapshot, for example, carries `lp` but not
+/// `lp_time`, which arrives in a separate packet.
+#[derive(Debug, Default)]
+struct QuoteState {
+    price: Option<f64>,
+    change: Option<f64>,
+    change_percent: Option<f64>,
+    timestamp: Option<u64>,
+    volume: Option<f64>,
+}
+
+/// Merge a `qsd`/`qdm` packet into `quotes` and return the symbol's last
+/// price.
+///
+/// Returns `None` for non-quote and error packets, for updates without a
+/// trade field (`lp`, `lp_time` or `volume`, such as bid/ask changes) and
+/// while the symbol's `lp` or `ch` hasn't been seen yet.
+fn parse_last_price(
+    packet: TradingViewPacket,
+    quotes: &mut HashMap<String, QuoteState>,
+) -> Option<TradingViewLastPrice> {
     if packet.packet_type != "qsd" && packet.packet_type != "qdm" {
         return None;
     }
@@ -74,30 +93,46 @@ fn parse_last_price(packet: TradingViewPacket) -> Option<TradingViewLastPrice> {
     if object.get("s").and_then(|s| s.as_str()) != Some("ok") {
         return None;
     }
-    let (symbol, currency) = object
-        .get("n")
-        .and_then(|n| n.as_str())
-        .map(parse_symbol_key)?;
+    // Keyed by the raw subject, which includes the currency, so one symbol
+    // subscribed in two currencies keeps two states.
+    let key = object.get("n").and_then(|n| n.as_str())?;
     let v = object.get("v").and_then(|v| v.as_object())?;
-    let price = v.get("lp").and_then(|p| p.as_f64())?;
-    let change = v.get("ch").and_then(|c| c.as_f64())?;
-    let change_percent = v.get("chp").and_then(|c| c.as_f64());
-    // `lp_time` is epoch seconds. Fall back to the current time in the same
-    // unit (older versions mixed milliseconds in here).
-    let timestamp = v
-        .get("lp_time")
-        .and_then(|t| t.as_u64())
-        .unwrap_or_else(|| Utc::now().timestamp().unsigned_abs());
-    let volume = v.get("volume").and_then(|v| v.as_f64()).unwrap_or_default();
+    let field = |name: &str| v.get(name).and_then(|value| value.as_f64());
 
+    let quote = quotes.entry(key.to_string()).or_default();
+    if let Some(price) = field("lp") {
+        quote.price = Some(price);
+    }
+    if let Some(change) = field("ch") {
+        quote.change = Some(change);
+    }
+    if let Some(change_percent) = field("chp") {
+        quote.change_percent = Some(change_percent);
+    }
+    // `lp_time` is the last trade's time in epoch seconds.
+    if let Some(timestamp) = v.get("lp_time").and_then(|t| t.as_u64()) {
+        quote.timestamp = Some(timestamp);
+    }
+    if let Some(volume) = field("volume") {
+        quote.volume = Some(volume);
+    }
+
+    if !["lp", "lp_time", "volume"]
+        .iter()
+        .any(|name| v.contains_key(*name))
+    {
+        return None;
+    }
+
+    let (symbol, currency) = parse_symbol_key(key);
     Some(TradingViewLastPrice {
         symbol,
         currency,
-        price,
-        change,
-        change_percent,
-        timestamp,
-        volume,
+        price: quote.price?,
+        change: quote.change?,
+        change_percent: quote.change_percent,
+        timestamp: quote.timestamp,
+        volume: quote.volume.unwrap_or_default(),
     })
 }
 
@@ -606,9 +641,14 @@ pub struct TradingViewLastPrice {
     /// [`TradingView::subscribe_to_symbols`].
     pub currency: Option<Currency>,
     pub price: f64,
-    pub timestamp: u64,
+    /// Time of the last trade in epoch seconds (TradingView's `lp_time`).
+    /// `None` until TradingView has sent one for the symbol. For a closed
+    /// market this is the session's last trade, not the time of the update.
+    pub timestamp: Option<u64>,
     pub change: f64,
     pub change_percent: Option<f64>,
+    /// The session's running volume, carried over from earlier updates
+    /// that included it. 0 until one has.
     pub volume: f64,
 }
 
@@ -625,7 +665,7 @@ impl TradingViewLastPrice {
         self.price
     }
 
-    pub fn get_timestamp(&self) -> u64 {
+    pub fn get_timestamp(&self) -> Option<u64> {
         self.timestamp
     }
 
@@ -1093,10 +1133,12 @@ impl TradingView {
                         continue;
                     }
                 };
+                // A new connection sends fresh snapshots, so start empty.
+                let mut quotes = HashMap::new();
                 while let Some(item) = inner.next().await {
                     match item {
                         Ok(packet) => {
-                            if let Some(price) = parse_last_price(packet) {
+                            if let Some(price) = parse_last_price(packet, &mut quotes) {
                                 yield price;
                             }
                         }
@@ -1329,14 +1371,97 @@ mod tests {
                              "lp_time": 1782981440, "volume": 123.0}}),
             ]),
         };
-        let price = parse_last_price(packet).expect("should parse");
+        let price = parse_last_price(packet, &mut HashMap::new()).expect("should parse");
         assert_eq!(price.symbol, "CME_MINI:ES1!");
         assert_eq!(price.currency, None);
         assert_eq!(price.price, 5000.25);
         assert_eq!(price.change, 1.5);
         assert_eq!(price.change_percent, Some(0.03));
-        assert_eq!(price.timestamp, 1782981440);
+        assert_eq!(price.timestamp, Some(1782981440));
         assert_eq!(price.volume, 123.0);
+    }
+
+    fn quote_packet(key: &str, values: Value) -> TradingViewPacket {
+        TradingViewPacket {
+            packet_type: "qsd".to_string(),
+            data: Some(vec![
+                json!("xs_session"),
+                json!({"n": key, "s": "ok", "v": values}),
+            ]),
+        }
+    }
+
+    #[test]
+    fn test_parse_last_price_closed_market_snapshot_keeps_trade_time() {
+        // As seen live for CME_MINI:NQ1! on a weekend: the last trade time
+        // arrives on its own, then a snapshot with the price but no lp_time.
+        let key = "={\"currency-id\":\"USD\",\"symbol\":\"CME_MINI:NQ1!\"}";
+        let mut quotes = HashMap::new();
+
+        let time_only = quote_packet(key, json!({"lp_time": 1795211940, "minute_loaded": true}));
+        assert!(parse_last_price(time_only, &mut quotes).is_none());
+
+        let snapshot = quote_packet(
+            key,
+            json!({"lp": 25126.5, "ch": -1473.75, "volume": 1360288.0, "description": "NQ"}),
+        );
+        let price = parse_last_price(snapshot, &mut quotes).expect("should parse");
+        assert_eq!(price.price, 25126.5);
+        assert_eq!(price.timestamp, Some(1795211940));
+        assert_eq!(price.volume, 1360288.0);
+    }
+
+    #[test]
+    fn test_parse_last_price_without_trade_time_has_none() {
+        let snapshot = quote_packet("CME_MINI:NQ1!", json!({"lp": 25126.5, "ch": -1473.75}));
+        let price = parse_last_price(snapshot, &mut HashMap::new()).expect("should parse");
+        assert_eq!(price.timestamp, None);
+    }
+
+    #[test]
+    fn test_parse_last_price_merges_partial_updates() {
+        let key = "COINBASE:BTCUSD";
+        let mut quotes = HashMap::new();
+
+        let full = quote_packet(
+            key,
+            json!({"lp": 60505.0, "ch": 419.0, "lp_time": 1795379252, "volume": 7206.0}),
+        );
+        parse_last_price(full, &mut quotes).expect("should parse");
+
+        // A new price within the same second carries no lp_time or volume.
+        let price_only = quote_packet(key, json!({"lp": 60508.48, "ch": 422.48}));
+        let price = parse_last_price(price_only, &mut quotes).expect("should parse");
+        assert_eq!(price.price, 60508.48);
+        assert_eq!(price.timestamp, Some(1795379252));
+        assert_eq!(price.volume, 7206.0);
+
+        // A trade at an unchanged price only moves lp_time and volume.
+        let trade_only = quote_packet(key, json!({"lp_time": 1795379255, "volume": 7207.0}));
+        let price = parse_last_price(trade_only, &mut quotes).expect("should parse");
+        assert_eq!(price.price, 60508.48);
+        assert_eq!(price.change, 422.48);
+        assert_eq!(price.timestamp, Some(1795379255));
+        assert_eq!(price.volume, 7207.0);
+
+        // Bid/ask changes aren't trades.
+        let bid_ask = quote_packet(key, json!({"bid": 60500.0, "ask": 60510.0}));
+        assert!(parse_last_price(bid_ask, &mut quotes).is_none());
+    }
+
+    #[test]
+    fn test_parse_last_price_keeps_currencies_apart() {
+        let usd = "={\"currency-id\":\"USD\",\"symbol\":\"CME_MINI:NQ1!\"}";
+        let eur = "={\"currency-id\":\"EUR\",\"symbol\":\"CME_MINI:NQ1!\"}";
+        let mut quotes = HashMap::new();
+
+        let usd_time = quote_packet(usd, json!({"lp_time": 1795211940}));
+        parse_last_price(usd_time, &mut quotes);
+
+        let eur_snapshot = quote_packet(eur, json!({"lp": 21500.0, "ch": -1200.0}));
+        let price = parse_last_price(eur_snapshot, &mut quotes).expect("should parse");
+        assert_eq!(price.currency, Some(Currency::Eur));
+        assert_eq!(price.timestamp, None);
     }
 
     #[test]
@@ -1349,7 +1474,7 @@ mod tests {
                        "s": "ok", "v": {"lp": 63012.5, "ch": -12.25}}),
             ]),
         };
-        let price = parse_last_price(packet).expect("should parse");
+        let price = parse_last_price(packet, &mut HashMap::new()).expect("should parse");
         assert_eq!(price.symbol, "COINBASE:BTCUSD");
         assert_eq!(price.currency, Some(Currency::Usd));
         assert_eq!(price.volume, 0.0);
@@ -1361,8 +1486,9 @@ mod tests {
             packet_type: "quote_completed".to_string(),
             data: Some(vec![json!("xs_session"), json!("CME_MINI:ES1!")]),
         };
-        assert!(parse_last_price(completed).is_none());
+        assert!(parse_last_price(completed, &mut HashMap::new()).is_none());
 
+        // A price without a known change yet.
         let no_change = TradingViewPacket {
             packet_type: "qsd".to_string(),
             data: Some(vec![
@@ -1370,7 +1496,7 @@ mod tests {
                 json!({"n": "CME_MINI:ES1!", "s": "ok", "v": {"lp": 5000.25}}),
             ]),
         };
-        assert!(parse_last_price(no_change).is_none());
+        assert!(parse_last_price(no_change, &mut HashMap::new()).is_none());
 
         let errored = TradingViewPacket {
             packet_type: "qsd".to_string(),
@@ -1379,7 +1505,7 @@ mod tests {
                 json!({"n": "CME_MINI:ES1!", "s": "error", "v": {"lp": 5000.25, "ch": 1.0}}),
             ]),
         };
-        assert!(parse_last_price(errored).is_none());
+        assert!(parse_last_price(errored, &mut HashMap::new()).is_none());
     }
 
     #[test]

@@ -53,6 +53,10 @@ pub(crate) fn ensure_crypto_provider() {
     use std::sync::Once;
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
+        // Deprecated since rustls 0.23.48 because ring lacks post-quantum key
+        // exchange. ring is kept on purpose: unlike aws-lc-rs it needs no C
+        // toolchain or cmake, which keeps static musl builds simple.
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
     });
 }

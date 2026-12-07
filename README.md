@@ -9,7 +9,7 @@ described below:
 
 ```toml
 [dependencies]
-tradingview = { version = "0.2", features = ["rustls"] } # or "native-tls"
+tradingview = { version = "0.4", features = ["rustls"] } # or "native-tls"
 ```
 
 ## TLS backends

@@ -484,19 +484,30 @@ pub struct Following {
     pubscript_updates: u32,
 }
 
+/// The signed-in user.
+///
+/// Only `auth_token` and `is_pro` affect how the library connects, so only
+/// they are required. The other fields are profile information, which
+/// TradingView has dropped from the sign-in response before (`reputation`),
+/// so they default when missing instead of failing the login.
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 pub struct User {
+    #[serde(default)]
     id: u32,
+    #[serde(default)]
     username: String,
+    #[serde(default)]
     reputation: f64,
     following: Option<u32>,
     followers: Option<u32>,
     is_pro: bool,
+    #[serde(default)]
     session_hash: String,
+    #[serde(default)]
     private_channel: String,
     auth_token: String,
 
-    #[serde(deserialize_with = "deserialize_datetime")]
+    #[serde(default, deserialize_with = "deserialize_datetime")]
     date_joined: DateTime<Utc>,
     active_broker: Option<String>,
 
@@ -1566,6 +1577,38 @@ mod tests {
         assert_eq!(user.session_hash, "ijkl");
         assert_eq!(user.private_channel, "mnop");
         assert_eq!(user.auth_token, "qrst");
+    }
+
+    #[tokio::test]
+    async fn test_login_user_without_profile_fields() {
+        let server = MockServer::start();
+
+        // TradingView stopped sending `reputation`, which failed every login.
+        // Only the fields the library needs are present here.
+        server.mock(|when, then| {
+            when.method(POST).path("/accounts/signin/");
+            then.status(200)
+                .header("Set-Cookie", "sessionid=abcd")
+                .header("Set-Cookie", "sessionid_sign=efgh")
+                .json_body(json!({
+                    "user": {
+                        "is_pro": false,
+                        "auth_token": "qrst"
+                    }
+                }));
+        });
+
+        let tv = TradingView::new(
+            ClientOptions::builder()
+                .server(Some(server.url("")))
+                .build(),
+        );
+        let user = tv.login("username", "password", false, None).await.unwrap();
+
+        assert_eq!(user.reputation, 0.0);
+        assert!(!user.is_pro);
+        assert_eq!(user.auth_token, "qrst");
+        assert_eq!(user.session, Some("abcd".to_string()));
     }
 
     #[tokio::test]

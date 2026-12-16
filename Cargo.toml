@@ -3,6 +3,7 @@ name = "tradingview"
 description = "Rust bindings for leveraging TradingView functionalities"
 version = "0.4.1"
 edition = "2021"
+rust-version = "1.98"
 authors = ["Jesper Håkansson <jesper@jesperh.se>"]
 repository = "https://github.com/drager/tradingview.git"
 license = "Apache-2.0"

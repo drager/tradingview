@@ -1,12 +1,14 @@
 use std::env;
+use std::io::{self, Write};
 
 use chrono::DateTime;
 use tradingview::{ClientOptions, Currency, TickerSymbol, TradingView};
 
 fn date(timestamp: u64) -> String {
-    DateTime::from_timestamp(timestamp as i64, 0)
-        .map(|date| date.format("%Y-%m-%d").to_string())
-        .unwrap_or_default()
+    i64::try_from(timestamp)
+        .ok()
+        .and_then(|timestamp| DateTime::from_timestamp(timestamp, 0))
+        .map_or_default(|date| date.format("%Y-%m-%d").to_string())
 }
 
 /// Format a value with `decimals` decimals and `unit`, or `-` when it's
@@ -20,6 +22,7 @@ fn value(value: Option<f64>, decimals: usize, unit: &str) -> String {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    let mut out = io::stdout();
     let client_options = ClientOptions::builder().build();
 
     // Earnings work without logging in, so this example skips `login`.
@@ -27,7 +30,10 @@ async fn main() -> anyhow::Result<()> {
 
     // Usage: fetch_earnings <currency> <ticker>...
     let mut args = env::args().skip(1);
-    let currency = Currency::from(args.next().expect("No currency provided").as_str());
+    let currency: Currency = args
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("No currency provided"))?
+        .parse()?;
     let tickers: Vec<TickerSymbol> = args
         .map(|symbol| {
             TickerSymbol::builder()
@@ -36,24 +42,25 @@ async fn main() -> anyhow::Result<()> {
                 .build()
         })
         .collect();
-    assert!(!tickers.is_empty(), "No tickers provided");
+    anyhow::ensure!(!tickers.is_empty(), "No tickers provided");
 
     // One call (and one websocket connection) for all tickers.
     let earnings = trading_view.earnings(&tickers).await?;
 
     for ticker in &tickers {
-        println!("== {}", ticker.get_symbol());
+        writeln!(out, "== {}", ticker.get_symbol())?;
 
         let reports = match &earnings[ticker] {
             Ok(reports) => reports,
             Err(e) => {
-                println!("error: {e}");
+                writeln!(out, "error: {e}")?;
                 continue;
             }
         };
 
         for report in reports {
-            println!(
+            writeln!(
+                out,
                 "{} (period ending {}): EPS {} (est {}), revenue {} (est {})",
                 date(report.get_release_date()),
                 date(report.get_fiscal_period_end()),
@@ -61,7 +68,7 @@ async fn main() -> anyhow::Result<()> {
                 value(report.get_eps_estimate(), 2, ""),
                 value(report.get_revenue(), 0, "M"),
                 value(report.get_revenue_estimate(), 0, "M"),
-            );
+            )?;
         }
     }
 

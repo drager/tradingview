@@ -1,18 +1,26 @@
-use std::io;
+use std::io::{self, Write};
 
 use futures::StreamExt;
 use tradingview::{ClientOptions, Currency, TickerSymbol, TradingView};
 
 fn on_two_factor() -> String {
-    println!("Enter two factor code: ");
-
-    let mut code = String::new();
-    io::stdin().read_line(&mut code).unwrap();
-    code.trim().to_string()
+    // A failed prompt or an unreadable stdin gives an empty code, which the
+    // login rejects.
+    if writeln!(io::stdout(), "Enter two factor code: ").is_err() {
+        return String::new();
+    }
+    io::stdin()
+        .lines()
+        .next()
+        .and_then(Result::ok)
+        .unwrap_or_default()
+        .trim()
+        .to_string()
 }
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    let mut out = io::stdout();
     env_logger::init();
 
     let client_options = ClientOptions::builder().build();
@@ -54,8 +62,8 @@ async fn main() -> anyhow::Result<()> {
     let mut instruments = trading_view.fetch_instruments(tickers).await?;
 
     while let Some(instrument) = instruments.next().await {
-        let instrument = instrument.unwrap();
-        println!("{:?}", instrument);
+        let instrument = instrument?;
+        writeln!(out, "{instrument:?}")?;
     }
 
     Ok(())

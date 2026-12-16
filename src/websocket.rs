@@ -77,7 +77,7 @@ fn generate_session_id(type_: &str) -> String {
         session_id.push(characters[random_index]);
     }
 
-    format!("{}_{}", type_, session_id)
+    format!("{type_}_{session_id}")
 }
 
 /// Drop repeated symbols by `key`, keeping the first occurrence of each.
@@ -103,7 +103,7 @@ pub(crate) fn dedupe_symbols<K: Eq + Hash>(
 }
 
 fn parse_ws_packet(data: &str) -> anyhow::Result<Vec<Either<TradingViewPacket, i32>>> {
-    log::debug!("Raw packet from websocket: {}", data);
+    log::debug!("Raw packet from websocket: {data}");
 
     let replace_regex = Regex::new(r"~h~")?;
     let split_regex = Regex::new(r"~m~\d+~m~")?;
@@ -145,10 +145,7 @@ fn parse_ws_packet(data: &str) -> anyhow::Result<Vec<Either<TradingViewPacket, i
                     Ok(number) => Some(Either::Right(number)),
                     Err(err) => {
                         log::debug!(
-                            "Failed to parse packet as json or number: {}, {}, {}",
-                            clean_packet,
-                            json_err,
-                            err
+                            "Failed to parse packet as json or number: {clean_packet}, {json_err}, {err}"
                         );
                         None
                     }
@@ -223,7 +220,12 @@ pub struct WebSocketClient {
 }
 
 impl WebSocketClient {
-    /// Create a new instance of the WebSocketClient struct
+    /// Create a new instance of the `WebSocketClient` struct
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when nobody is logged in, or when connecting fails,
+    /// after retrying while TradingView answers with HTTP 429.
     pub async fn new(user: Arc<Mutex<Option<User>>>) -> anyhow::Result<Self> {
         let user = user
             .lock()
@@ -237,6 +239,11 @@ impl WebSocketClient {
     /// Like [`Self::new`], but connects as a visitor when nobody is logged
     /// in. Only for data TradingView shows visitors unchanged, such as
     /// earnings: a visitor's prices are delayed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when connecting fails, after retrying while
+    /// TradingView answers with HTTP 429.
     pub async fn new_or_anonymous(user: Arc<Mutex<Option<User>>>) -> anyhow::Result<Self> {
         let user = user.lock().await.clone();
 
@@ -300,8 +307,9 @@ impl WebSocketClient {
                         .get("Retry-After")
                         .and_then(|v| v.to_str().ok())
                         .and_then(|v| v.trim().parse::<u64>().ok())
-                        .map(|secs| Duration::from_secs(secs).min(CONNECT_MAX_RETRY_AFTER))
-                        .unwrap_or(backoff);
+                        .map_or(backoff, |secs| {
+                            Duration::from_secs(secs).min(CONNECT_MAX_RETRY_AFTER)
+                        });
                     log::warn!(
                         "TradingView websocket handshake rate limited (429); retrying in {delay:?} \
                          (attempt {attempt}/{CONNECT_MAX_ATTEMPTS})"
@@ -318,6 +326,10 @@ impl WebSocketClient {
     /// Subscribe to a ticker symbol
     ///
     /// This function allows subscribing to real-time price updates.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when sending the subscription fails.
     pub async fn subscribe(
         mut self,
         ticker_symbols: &[TickerSymbol],
@@ -347,7 +359,7 @@ impl WebSocketClient {
             .await?;
         }
 
-        self.listen_to_incoming().await
+        Ok(self.listen_to_incoming())
     }
 
     /// Fetch the last `range` bars at `timeframe` for every symbol over this
@@ -356,6 +368,11 @@ impl WebSocketClient {
     /// The outer error covers failures before any series is requested
     /// (e.g. auth). Afterwards each symbol gets its own result, so a bad
     /// ticker or a dropped connection doesn't discard what already arrived.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when authenticating fails. Errors after that are
+    /// reported per symbol.
     pub async fn historical_data(
         mut self,
         ticker_symbols: &[TickerSymbol],
@@ -383,14 +400,14 @@ impl WebSocketClient {
                 },
                 "series_completed",
                 |mut bars| {
-                    bars.sort_by_key(|bar| bar.get_timestamp());
+                    bars.sort_by_key(super::Ohlc::get_timestamp);
                     bars.dedup_by_key(|bar| bar.get_timestamp());
                     bars
                 },
             )
             .await;
 
-        let _ = self.write_stream.close().await;
+        self.close().await;
 
         Ok(results)
     }
@@ -401,6 +418,11 @@ impl WebSocketClient {
     /// Each symbol gets a chart session with TradingView's built-in earnings
     /// study on a daily series. Errors are reported per symbol, as in
     /// [`Self::historical_data`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when authenticating fails. Errors after that are
+    /// reported per symbol.
     pub async fn earnings(
         mut self,
         ticker_symbols: &[TickerSymbol],
@@ -437,14 +459,14 @@ impl WebSocketClient {
                 },
                 "study_completed",
                 |mut reports| {
-                    reports.sort_by_key(|report| report.get_release_date());
+                    reports.sort_by_key(super::Earnings::get_release_date);
                     reports.dedup_by_key(|report| report.get_release_date());
                     reports
                 },
             )
             .await;
 
-        let _ = self.write_stream.close().await;
+        self.close().await;
 
         Ok(results)
     }
@@ -546,13 +568,13 @@ impl WebSocketClient {
                                 symbol,
                                 Err(anyhow!("{}: {:?}", packet.packet_type, packet.data)),
                             );
-                            let _ = self.delete_chart_session(&chart_session).await;
+                            self.end_chart_session(&chart_session).await;
                         }
                     }
                     packet_type if packet_type == completed => {
                         if let Some((symbol, state)) = in_flight.remove(&chart_session) {
                             results.insert(symbol, Ok(finish(state)));
-                            let _ = self.delete_chart_session(&chart_session).await;
+                            self.end_chart_session(&chart_session).await;
                         }
                     }
                     _ => {
@@ -578,6 +600,23 @@ impl WebSocketClient {
         results
     }
 
+    /// Close the socket once a batch is done. A failure only means the
+    /// server already dropped it.
+    async fn close(&mut self) {
+        if let Err(e) = self.write_stream.close().await {
+            log::debug!("Failed to close the WebSocket: {e}");
+        }
+    }
+
+    /// Delete a finished chart session. Its result is already collected, so
+    /// a failure is only logged, and the socket's next read reports a dead
+    /// connection.
+    async fn end_chart_session(&mut self, chart_session: &str) {
+        if let Err(e) = self.delete_chart_session(chart_session).await {
+            log::debug!("Failed to delete chart session {chart_session}: {e}");
+        }
+    }
+
     async fn delete_chart_session(&mut self, chart_session: &str) -> anyhow::Result<()> {
         self.send(&format_ws_packet(&Either::Left(TradingViewPacket {
             packet_type: "chart_delete_session".to_owned(),
@@ -586,6 +625,12 @@ impl WebSocketClient {
         .await
     }
 
+    /// Request each symbol's instrument details and stream the socket's
+    /// packets.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when sending the request fails.
     pub async fn fetch_instruments(
         mut self,
         ticker_symbols: &[TickerSymbol],
@@ -615,13 +660,15 @@ impl WebSocketClient {
         self.send(&format_ws_packet(&Either::Left(tv_packet)))
             .await?;
 
-        self.listen_to_incoming().await
+        Ok(self.listen_to_incoming())
     }
 
-    pub async fn listen_to_incoming(
+    /// Turn the socket into a stream of its packets, answering
+    /// TradingView's pings along the way. The stream ends after its first
+    /// error, such as the server closing the connection.
+    pub fn listen_to_incoming(
         self,
-    ) -> anyhow::Result<Box<dyn Stream<Item = anyhow::Result<TradingViewPacket>> + Unpin + Send>>
-    {
+    ) -> Box<dyn Stream<Item = anyhow::Result<TradingViewPacket>> + Unpin + Send> {
         let Self {
             mut read_stream,
             write_stream,
@@ -639,19 +686,19 @@ impl WebSocketClient {
                         match Self::handle_ws_package(&text, &mut write_stream).await {
                             Ok(packets) => {
                                 for packet in packets {
-                                    log::debug!("Received packet: {:?}", packet);
+                                    log::debug!("Received packet: {packet:?}");
                                     yield Ok(packet);
                                 }
                             },
                             Err(e) => {
-                                log::error!("Error handling WebSocket package: {}", e);
+                                log::error!("Error handling WebSocket package: {e}");
                                 yield Err(e);
                                 break;
                             }
                         }
                     }
                     Some(Ok(Message::Close(reason))) => {
-                        log::error!("WebSocket connection closed by server: {:?}", reason);
+                        log::error!("WebSocket connection closed by server: {reason:?}");
                         yield Err(anyhow!("WebSocket connection closed by server"));
                         break;
                     }
@@ -659,7 +706,7 @@ impl WebSocketClient {
                         log::warn!("Received unhandled WebSocket message type");
                     }
                     Some(Err(e)) => {
-                        log::error!("Error reading WebSocket message: {}", e);
+                        log::error!("Error reading WebSocket message: {e}");
                         yield Err(anyhow!("Error reading WebSocket message"));
                         break;
                     }
@@ -672,7 +719,7 @@ impl WebSocketClient {
             }
         };
 
-        Ok(Box::new(data_stream.boxed()))
+        Box::new(data_stream.boxed())
     }
 
     async fn send_auth_message(&mut self) -> anyhow::Result<()> {
@@ -694,23 +741,29 @@ impl WebSocketClient {
     async fn send(&mut self, msg: &str) -> anyhow::Result<()> {
         let msg = Message::Text(msg.into());
 
-        log::debug!("Sending message to websocket: {}", msg);
+        log::debug!("Sending message to websocket: {msg}");
 
-        self.write_stream.send(msg).await.map_err(|e| e.into())
+        self.write_stream
+            .send(msg)
+            .await
+            .map_err(std::convert::Into::into)
     }
 
     async fn ping(
         ping_number: i32,
         write_stream: &mut SplitSink<WsStream, Message>,
     ) -> anyhow::Result<()> {
-        let ping_message = format!("~h~{}", ping_number);
+        let ping_message = format!("~h~{ping_number}");
         let packet_string = format_ws_packet(&Either::Right(&ping_message));
 
-        log::debug!("Sending ping: {:?}", packet_string);
+        log::debug!("Sending ping: {packet_string:?}");
 
         let msg = Message::Text(packet_string.into());
 
-        write_stream.send(msg).await.map_err(|e| e.into())
+        write_stream
+            .send(msg)
+            .await
+            .map_err(std::convert::Into::into)
     }
 
     async fn handle_ws_package(
@@ -729,13 +782,14 @@ impl WebSocketClient {
                     {
                         let p = tv_packet.data.take().unwrap_or_default();
 
-                        log::error!("Critical error: {:?}. Closing websocket connection...", p);
+                        log::error!("Critical error: {p:?}. Closing websocket connection...");
 
-                        let _ = write_stream.close().await;
+                        if let Err(e) = write_stream.close().await {
+                            log::debug!("Failed to close the WebSocket: {e}");
+                        }
 
                         return Err(anyhow::anyhow!(format!(
-                            "Critical error: {:?}. Closing websocket connection...",
-                            p
+                            "Critical error: {p:?}. Closing websocket connection..."
                         )));
                     }
 
@@ -743,17 +797,14 @@ impl WebSocketClient {
                         if let Some(Value::Object(obj)) = data.get(1) {
                             if let Some(Value::String(s)) = obj.get("s") {
                                 if s == "error" {
-                                    log::error!("Error in packet: {:?}", tv_packet);
+                                    log::error!("Error in packet: {tv_packet:?}");
 
-                                    return Err(anyhow::anyhow!(
-                                        "Error in packet: {:?}",
-                                        tv_packet
-                                    ));
+                                    return Err(anyhow::anyhow!("Error in packet: {tv_packet:?}"));
                                 }
                             }
                         }
                     } else {
-                        log::warn!("Packet missing expected data field: {:?}", tv_packet);
+                        log::warn!("Packet missing expected data field: {tv_packet:?}");
                     }
 
                     processed_packets.push(tv_packet);
@@ -772,36 +823,32 @@ impl WebSocketClient {
 mod tests {
     use super::*;
     use crate::Currency;
+    use anyhow::bail;
 
     #[test]
-    fn test_parse_ws_packet() {
+    fn test_parse_ws_packet() -> anyhow::Result<()> {
         let data = r#"~m~208~m~{"m":"qsd","p":["xs_MNEYASv50aGa",{"n":"={\"currency-id\":\"USD\",\"symbol\":\"BITSTAMP:BTCUSD\"}","s":"ok","v":{"trade_loaded":true,"bid_size":0.39190755,"bid":27161.0,"ask_size":0.19131476,"ask":27162.0}}]}"#;
 
-        let parsed = parse_ws_packet(data).unwrap();
+        let parsed = parse_ws_packet(data)?;
 
         // Construct the expected TradingViewPacket
         let expected_p = vec![
-        Value::String("xs_MNEYASv50aGa".to_string()),
-        Value::Object(
-            serde_json::from_str(
-                r#"{"n":"{\"currency-id\":\"USD\",\"symbol\":\"BITSTAMP:BTCUSD\"}","s":"ok","v":{"trade_loaded":true,"bid_size":0.39190755,"bid":27161.0,"ask_size":0.19131476,"ask":27162.0}}"#
-            ).unwrap()
-        ),
-    ];
+            Value::String("xs_MNEYASv50aGa".to_string()),
+            Value::Object(serde_json::from_str(
+                r#"{"n":"{\"currency-id\":\"USD\",\"symbol\":\"BITSTAMP:BTCUSD\"}","s":"ok","v":{"trade_loaded":true,"bid_size":0.39190755,"bid":27161.0,"ask_size":0.19131476,"ask":27162.0}}"#,
+            )?),
+        ];
         let expected_packet = TradingViewPacket {
             packet_type: "qsd".to_string(),
             data: Some(expected_p),
         };
 
         // Compare the first packet in parsed with the expected packet
-        if let Some(Either::Left(first_packet)) = parsed.first() {
-            assert_eq!(first_packet, &expected_packet);
-        } else {
-            panic!(
-                "Parsed data did not contain a TradingViewPacket, but was: {:?}",
-                parsed
-            );
-        }
+        let Some(Either::Left(first_packet)) = parsed.first() else {
+            bail!("Parsed data did not contain a TradingViewPacket, but was: {parsed:?}");
+        };
+        assert_eq!(first_packet, &expected_packet);
+        Ok(())
     }
 
     #[test]
@@ -829,133 +876,110 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_ws_packet_ping_number() {
-        let data = r#"~h~1"#;
+    fn test_parse_ws_packet_ping_number() -> anyhow::Result<()> {
+        let data = r"~h~1";
 
-        let parsed = parse_ws_packet(data).unwrap();
+        let parsed = parse_ws_packet(data)?;
 
         // Compare the first packet in parsed with the expected packet
-        if let Some(Either::Right(ping_number)) = parsed.first() {
-            assert_eq!(ping_number, &1);
-        } else {
-            panic!(
-                "Parsed data did not contain a ping number, but was: {:?}",
-                parsed
-            );
-        }
+        let Some(Either::Right(ping_number)) = parsed.first() else {
+            bail!("Parsed data did not contain a ping number, but was: {parsed:?}");
+        };
+        assert_eq!(ping_number, &1);
+        Ok(())
     }
 
     #[test]
-    fn test_parse_ws_packet_empty() {
+    fn test_parse_ws_packet_empty() -> anyhow::Result<()> {
         let data = "";
-        let parsed = parse_ws_packet(data).unwrap();
+        let parsed = parse_ws_packet(data)?;
         assert!(
             parsed.is_empty(),
             "Parsed data should be empty for empty input"
         );
+        Ok(())
     }
 
     #[test]
-    fn test_parse_ws_packet_invalid_json() {
+    fn test_parse_ws_packet_invalid_json() -> anyhow::Result<()> {
         let data = r#"~m~208~m~{"m":,,"p":["xs_MNEYASv50aGa",{"n":"={\"currency-id\":\"USD\",\"symbol\":\"BITSTAMP:BTCUSD\"}","s":"ok","v":{"trade_loaded":true,"bid_size":0.39190755,"bid":27161.0,"ask_size":0.19131476,"ask":27162.0}}]}"#;
-        let parsed = parse_ws_packet(data);
-        assert!(parsed.is_ok(), "Parsing should not fail for invalid JSON");
+        // Parsing should not fail for invalid JSON
+        let parsed = parse_ws_packet(data)?;
         assert!(
-            parsed.unwrap().is_empty(),
+            parsed.is_empty(),
             "Parsed data should be empty for invalid JSON"
         );
+        Ok(())
     }
 
     #[test]
-    fn test_parse_ws_packet_missing_p_field() {
+    fn test_parse_ws_packet_missing_p_field() -> anyhow::Result<()> {
         let data = r#"~m~208~m~{"m":"qsd"}"#; // missing "p" field
-        let parsed = parse_ws_packet(data);
-        assert!(parsed.is_ok(), "Parsing should not fail for missing fields");
+                                              // Parsing should not fail for missing fields
+        let parsed = parse_ws_packet(data)?;
 
         // Compare the first packet in parsed with the expected packet
-        if let Some(Either::Left(first_packet)) = parsed.unwrap().first() {
-            assert_eq!(first_packet.packet_type, "qsd".to_string());
-            assert_eq!(first_packet.data, None);
-        } else {
-            panic!("Parsed data did not contain a TradingViewPacket",);
-        }
+        let Some(Either::Left(first_packet)) = parsed.first() else {
+            bail!("Parsed data did not contain a TradingViewPacket");
+        };
+        assert_eq!(first_packet.packet_type, "qsd".to_string());
+        assert_eq!(first_packet.data, None);
+        Ok(())
     }
 
     #[test]
-    fn test_parse_ws_packet_missing_m_field() {
+    fn test_parse_ws_packet_missing_m_field() -> anyhow::Result<()> {
         let data = r#"~m~208~m~{"p":["xs_MNEYASv50aGa",{"n":"={\"currency-id\":\"USD\",\"symbol\":\"BITSTAMP:BTCUSD\"}","s":"ok","v":{"trade_loaded":true,"bid_size":0.39190755,"bid":27161.0,"ask_size":0.19131476,"ask":27162.0}}]}"#; // missing "m" field
-        let parsed = parse_ws_packet(data);
-        assert!(parsed.is_ok(), "Parsing should not fail for missing fields");
+                                                                                                                                                                                                                                         // Parsing should not fail for missing fields
+        let parsed = parse_ws_packet(data)?;
 
         // Compare the first packet in parsed with the expected packet
-        if let Some(Either::Left(first_packet)) = parsed.unwrap().first() {
-            assert_eq!(first_packet.packet_type, "m".to_string());
-            assert_eq!(
-                first_packet.data,
-                Some(vec![
-                    Value::String("xs_MNEYASv50aGa".to_string()),
-                    Value::Object(
-                        serde_json::from_str(
-                            r#"{"n":"{\"currency-id\":\"USD\",\"symbol\":\"BITSTAMP:BTCUSD\"}","s":"ok","v":{"trade_loaded":true,"bid_size":0.39190755,"bid":27161.0,"ask_size":0.19131476,"ask":27162.0}}"#
-                        )
-                        .unwrap()
-                    ),
-                ])
-            );
-        } else {
-            panic!("Parsed data did not contain a TradingViewPacket",);
-        }
+        let Some(Either::Left(first_packet)) = parsed.first() else {
+            bail!("Parsed data did not contain a TradingViewPacket");
+        };
+        assert_eq!(first_packet.packet_type, "m".to_string());
+        assert_eq!(
+            first_packet.data,
+            Some(vec![
+                Value::String("xs_MNEYASv50aGa".to_string()),
+                Value::Object(serde_json::from_str(
+                    r#"{"n":"{\"currency-id\":\"USD\",\"symbol\":\"BITSTAMP:BTCUSD\"}","s":"ok","v":{"trade_loaded":true,"bid_size":0.39190755,"bid":27161.0,"ask_size":0.19131476,"ask":27162.0}}"#
+                )?),
+            ])
+        );
+        Ok(())
     }
 
     #[test]
-    fn test_parse_ws_packet_multiple() {
+    fn test_parse_ws_packet_multiple() -> anyhow::Result<()> {
         let data = r#"~m~114~m~{"m":"qsd","p":["xs_kujC8txR2L01",{"n":"OMXSTO:OMXS30","s":"ok","v":{"minute_loaded":true,"lp_time":1730462340}}]}~m~92~m~{"m":"qsd","p":["xs_kujC8txR2L01",{"n":"OMXSTO:OMXS30","s":"ok","v":{"trade_loaded":true}}]}~m~3295~m~{"m":"qsd","p":["xs_kujC8txR2L01",{"n":"OMXSTO:OMXS30","s":"ok","v":{"first_bar_time_1d":528422400,"regular_close":2542.4079}}]}~m~97~m~{"m":"qsd","p":["xs_kujC8txR2L01",{"n":"OMXSTO:OMXS30","s":"ok","v":{"fundamental_data":false}}]}~m~63~m~{"m":"quote_completed","p":["xs_kujC8txR2L01","OMXSTO:OMXS30"]}"#;
 
-        let parsed_packets = parse_ws_packet(data).unwrap();
+        let parsed_packets = parse_ws_packet(data)?;
 
-        // Check that we have 5 packets
-        assert_eq!(parsed_packets.len(), 5, "Expected 5 packets");
+        // Every frame parses as a packet, in order
+        let packets: Vec<&TradingViewPacket> = parsed_packets
+            .iter()
+            .filter_map(|packet| packet.as_ref().left())
+            .collect();
+        let types: Vec<&str> = packets
+            .iter()
+            .map(|packet| packet.packet_type.as_str())
+            .collect();
+        assert_eq!(types, ["qsd", "qsd", "qsd", "qsd", "quote_completed"]);
+        assert_eq!(parsed_packets.len(), 5, "Expected only packets");
+        assert!(packets.iter().all(|packet| packet.data.is_some()));
 
-        // Check the packet type for each parsed packet and confirm key data
-        if let Either::Left(packet1) = &parsed_packets[0] {
-            assert_eq!(packet1.packet_type, "qsd");
-            assert!(packet1.data.is_some());
-            let p_data = packet1.data.as_ref().unwrap();
-            assert_eq!(p_data[0], Value::String("xs_kujC8txR2L01".to_string()));
-        } else {
-            panic!("Packet 1 did not parse as expected");
-        }
-
-        if let Either::Left(packet2) = &parsed_packets[1] {
-            assert_eq!(packet2.packet_type, "qsd");
-            assert!(packet2.data.is_some());
-        } else {
-            panic!("Packet 2 did not parse as expected");
-        }
-
-        if let Either::Left(packet3) = &parsed_packets[2] {
-            assert_eq!(packet3.packet_type, "qsd");
-            assert!(packet3.data.is_some());
-        } else {
-            panic!("Packet 3 did not parse as expected");
-        }
-
-        if let Either::Left(packet4) = &parsed_packets[3] {
-            assert_eq!(packet4.packet_type, "qsd");
-            assert!(packet4.data.is_some());
-        } else {
-            panic!("Packet 4 did not parse as expected");
-        }
-
-        if let Either::Left(packet5) = &parsed_packets[4] {
-            assert_eq!(packet5.packet_type, "quote_completed");
-            assert!(packet5.data.is_some());
-            let p_data = packet5.data.as_ref().unwrap();
-            assert_eq!(p_data[0], Value::String("xs_kujC8txR2L01".to_string()));
-            assert_eq!(p_data[1], Value::String("OMXSTO:OMXS30".to_string()));
-        } else {
-            panic!("Packet 5 did not parse as expected");
-        }
+        // Confirm key data of the first and last packet
+        let session = Value::String("xs_kujC8txR2L01".to_string());
+        assert_eq!(
+            packets[0].data.as_deref().and_then(<[Value]>::first),
+            Some(&session)
+        );
+        assert_eq!(
+            packets[4].data.as_deref(),
+            Some(&[session, Value::String("OMXSTO:OMXS30".to_string())][..])
+        );
+        Ok(())
     }
 
     mod format_ws_packet {
@@ -980,7 +1004,7 @@ mod tests {
         fn test_format_ws_packet_ping_number() {
             let ping_number = "1";
 
-            let ping_message = format!("~h~{}", ping_number);
+            let ping_message = format!("~h~{ping_number}");
             let formatted = format_ws_packet(&Either::Right(&ping_message));
 
             assert_eq!(formatted, "~m~4~m~~h~1");

@@ -1,8 +1,11 @@
+use std::io::{self, Write};
+
 use futures::StreamExt;
 use tradingview::{ClientOptions, Currency, TickerSymbol, TradingView, User};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    let mut out = io::stdout();
     let client_options = ClientOptions::builder().build();
 
     let trading_view = TradingView::new(client_options);
@@ -29,7 +32,8 @@ async fn main() -> anyhow::Result<()> {
         .await?;
 
     while let Some(data) = stream.next().await {
-        println!(
+        writeln!(
+            out,
             "{} {} {:?} ({} | {}%) Volume: {} {}",
             data.get_symbol(),
             data.get_price(),
@@ -37,12 +41,15 @@ async fn main() -> anyhow::Result<()> {
             data.get_change(),
             data.get_change_percent().unwrap_or_default(),
             data.get_volume(),
-            match data.get_update_mode().and_then(|mode| mode.get_delay()) {
+            match data
+                .get_update_mode()
+                .and_then(tradingview::UpdateMode::get_delay)
+            {
                 Some(delay) if delay.is_zero() => "(real-time)".to_string(),
                 Some(delay) => format!("(delayed {} min)", delay.as_secs() / 60),
                 None => "(update mode unknown)".to_string(),
             }
-        );
+        )?;
     }
 
     Ok(())

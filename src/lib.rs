@@ -1,4 +1,4 @@
-use chrono::serde::ts_seconds;
+use chrono::serde::ts_seconds_option;
 use chrono::{DateTime, Utc};
 use chrono::{NaiveDate, TimeZone};
 use futures::lock::Mutex;
@@ -45,7 +45,7 @@ pub(crate) const DEFAULT_USER_AGENT: &str =
 ///
 /// Without this, feature unification can enable both `ring` and `aws-lc-rs`
 /// on the shared rustls crate, and rustls then panics on the first TLS
-/// handshake ("no process-level CryptoProvider"). An explicit install
+/// handshake ("no process-level `CryptoProvider`"). An explicit install
 /// resolves the ambiguity. Callers that want a different provider can
 /// install their own before the first request (ours is a no-op then).
 #[cfg(feature = "rustls")]
@@ -57,7 +57,10 @@ pub(crate) fn ensure_crypto_provider() {
         // exchange. ring is kept on purpose: unlike aws-lc-rs it needs no C
         // toolchain or cmake, which keeps static musl builds simple.
         #[allow(deprecated)]
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let installed = rustls::crypto::ring::default_provider().install_default();
+        if installed.is_err() {
+            log::debug!("A rustls crypto provider was already installed");
+        }
     });
 }
 
@@ -102,7 +105,7 @@ fn parse_last_price(
     // subscribed in two currencies keeps two states.
     let key = object.get("n").and_then(|n| n.as_str())?;
     let v = object.get("v").and_then(|v| v.as_object())?;
-    let field = |name: &str| v.get(name).and_then(|value| value.as_f64());
+    let field = |name: &str| v.get(name).and_then(serde_json::Value::as_f64);
 
     let quote = quotes.entry(key.to_string()).or_default();
     if let Some(price) = field("lp") {
@@ -115,7 +118,7 @@ fn parse_last_price(
         quote.change_percent = Some(change_percent);
     }
     // `lp_time` is the last trade's time in epoch seconds.
-    if let Some(timestamp) = v.get("lp_time").and_then(|t| t.as_u64()) {
+    if let Some(timestamp) = v.get("lp_time").and_then(serde_json::Value::as_u64) {
         quote.timestamp = Some(timestamp);
     }
     if let Some(volume) = field("volume") {
@@ -145,6 +148,19 @@ fn parse_last_price(
     })
 }
 
+/// A whole number such as a timestamp, which TradingView sends as a JSON
+/// float like `1797431400.0`. `None` when it's missing, negative, fractional,
+/// not finite or too large for a `u64`.
+fn whole_number(value: Option<&Value>) -> Option<u64> {
+    let value = value?;
+    value.as_u64().or_else(|| {
+        // std has no checked float to integer conversion. A whole float
+        // displays without a fraction, so parsing its text is exact, and
+        // anything else fails to parse.
+        value.as_f64()?.to_string().parse().ok()
+    })
+}
+
 /// Extract the bars from a `timescale_update` packet.
 ///
 /// The payload is `[chart_session, {"$prices": {"s": [{"v": [time, open,
@@ -160,7 +176,7 @@ fn parse_timescale_update(packet: &TradingViewPacket) -> Vec<Ohlc> {
 
     let value = |row: &[Value], index: usize| {
         row.get(index)
-            .and_then(|value| value.as_f64())
+            .and_then(serde_json::Value::as_f64)
             .unwrap_or(0.0)
     };
 
@@ -169,7 +185,7 @@ fn parse_timescale_update(packet: &TradingViewPacket) -> Vec<Ohlc> {
         .filter_map(|item| item.get("v").and_then(|v| v.as_array()))
         .map(|row| {
             Ohlc::builder()
-                .timestamp(value(row, 0) as u64)
+                .timestamp(whole_number(row.first()).unwrap_or_default())
                 .open(value(row, 1))
                 .high(value(row, 2))
                 .low(value(row, 3))
@@ -199,7 +215,7 @@ fn parse_earnings(packet: &TradingViewPacket, study_id: &str) -> Vec<Earnings> {
     // TradingView sends 1e100 for "no value".
     let value = |row: &[Value], index: usize| {
         row.get(index)
-            .and_then(|value| value.as_f64())
+            .and_then(serde_json::Value::as_f64)
             .filter(|value| value.is_finite() && value.abs() < 1e99)
     };
 
@@ -208,8 +224,8 @@ fn parse_earnings(packet: &TradingViewPacket, study_id: &str) -> Vec<Earnings> {
         .filter_map(|item| item.get("v").and_then(|v| v.as_array()))
         .filter_map(|row| {
             Some(Earnings {
-                release_date: (value(row, 4)? / 1000.0) as u64,
-                fiscal_period_end: value(row, 3).unwrap_or_default() as u64,
+                release_date: whole_number(row.get(4))? / 1000,
+                fiscal_period_end: whole_number(row.get(3)).unwrap_or_default(),
                 eps: value(row, 5),
                 eps_estimate: value(row, 2),
                 eps_gaap: value(row, 1),
@@ -218,6 +234,20 @@ fn parse_earnings(packet: &TradingViewPacket, study_id: &str) -> Vec<Earnings> {
             })
         })
         .collect()
+}
+
+/// The text after the first `"key":` in a JSON body, up to the next comma.
+/// For unquoted values such as numbers and booleans.
+fn raw_json_field<'a>(body: &'a str, key: &str) -> Option<&'a str> {
+    let pattern = format!("{key}\":");
+    body.split(pattern.as_str()).nth(1)?.split(',').next()
+}
+
+/// The string after the first `"key":"` in a JSON body, up to its closing
+/// quote.
+fn string_json_field<'a>(body: &'a str, key: &str) -> Option<&'a str> {
+    let pattern = format!("{key}\":\"");
+    body.split(pattern.as_str()).nth(1)?.split('"').next()
 }
 
 /// Resolve the quote subject of a `qsd`/`qdm` entry to `EXCH:SYM` and the
@@ -290,21 +320,7 @@ where
     Utc.timestamp_opt(timestamp, 0)
         .single()
         .map(Some)
-        .ok_or_else(|| serde::de::Error::custom(format!("Invalid Unix timestamp: {}", timestamp)))
-}
-
-fn serialize_timestamp<S>(
-    datetime: &Option<DateTime<Utc>>,
-    serializer: S,
-) -> Result<S::Ok, S::Error>
-where
-    S: Serializer,
-{
-    // Serialize DateTime as Unix timestamp (seconds since epoch)
-    match datetime {
-        Some(dt) => ts_seconds::serialize(dt, serializer),
-        _ => unreachable!(),
-    }
+        .ok_or_else(|| serde::de::Error::custom(format!("Invalid Unix timestamp: {timestamp}")))
 }
 
 #[derive(Debug, Serialize, Deserialize, TypedBuilder)]
@@ -363,28 +379,28 @@ pub struct Instrument {
     pub timezone: String,
     #[serde(
         deserialize_with = "deserialize_timestamp",
-        serialize_with = "serialize_timestamp",
+        serialize_with = "ts_seconds_option::serialize",
         skip_serializing_if = "Option::is_none"
     )]
     #[serde(default)]
     pub earnings_release_date: Option<DateTime<Utc>>,
     #[serde(
         deserialize_with = "deserialize_timestamp",
-        serialize_with = "serialize_timestamp",
+        serialize_with = "ts_seconds_option::serialize",
         skip_serializing_if = "Option::is_none"
     )]
     #[serde(default)]
     pub earnings_release_next_date: Option<DateTime<Utc>>,
     #[serde(
         deserialize_with = "deserialize_timestamp",
-        serialize_with = "serialize_timestamp",
+        serialize_with = "ts_seconds_option::serialize",
         skip_serializing_if = "Option::is_none"
     )]
     #[serde(default)]
     pub open_time: Option<DateTime<Utc>>,
     #[serde(
         deserialize_with = "deserialize_timestamp",
-        serialize_with = "serialize_timestamp",
+        serialize_with = "ts_seconds_option::serialize",
         skip_serializing_if = "Option::is_none"
     )]
     #[serde(default)]
@@ -409,10 +425,12 @@ pub struct TickerSymbol {
 }
 
 impl TickerSymbol {
+    #[must_use]
     pub fn get_symbol(&self) -> &str {
         &self.symbol
     }
 
+    #[must_use]
     pub fn get_currency(&self) -> &Currency {
         &self.currency
     }
@@ -429,26 +447,32 @@ pub struct Ohlc {
 }
 
 impl Ohlc {
+    #[must_use]
     pub fn get_open(&self) -> f64 {
         self.open
     }
 
+    #[must_use]
     pub fn get_high(&self) -> f64 {
         self.high
     }
 
+    #[must_use]
     pub fn get_low(&self) -> f64 {
         self.low
     }
 
+    #[must_use]
     pub fn get_close(&self) -> f64 {
         self.close
     }
 
+    #[must_use]
     pub fn get_volume(&self) -> f64 {
         self.volume
     }
 
+    #[must_use]
     pub fn get_timestamp(&self) -> u64 {
         self.timestamp
     }
@@ -474,21 +498,25 @@ pub struct Earnings {
 impl Earnings {
     /// Day of the release, as epoch seconds at midnight UTC. It doesn't say
     /// whether the report came before, during or after trading hours.
+    #[must_use]
     pub fn get_release_date(&self) -> u64 {
         self.release_date
     }
 
     /// End of the fiscal period the report covers, in epoch seconds.
+    #[must_use]
     pub fn get_fiscal_period_end(&self) -> u64 {
         self.fiscal_period_end
     }
 
     /// Earnings per share as reported, on the same basis as the estimate
     /// (usually adjusted for one-off items). `None` until released.
+    #[must_use]
     pub fn get_eps(&self) -> Option<f64> {
         self.eps
     }
 
+    #[must_use]
     pub fn get_eps_estimate(&self) -> Option<f64> {
         self.eps_estimate
     }
@@ -496,22 +524,26 @@ impl Earnings {
     /// Earnings per share from net income (GAAP), which includes one-off
     /// items. It can differ a lot from [`Self::get_eps`], e.g. 0.97 against
     /// 1.64 for AAPL's report of 2024-10-31.
+    #[must_use]
     pub fn get_eps_gaap(&self) -> Option<f64> {
         self.eps_gaap
     }
 
     /// Revenue for the period, in millions of the reporting currency.
+    #[must_use]
     pub fn get_revenue(&self) -> Option<f64> {
         self.revenue
     }
 
     /// Revenue estimate, in millions of the reporting currency.
+    #[must_use]
     pub fn get_revenue_estimate(&self) -> Option<f64> {
         self.revenue_estimate
     }
 
     /// Whether the report has been released, i.e. has a reported EPS or
     /// revenue.
+    #[must_use]
     pub fn is_released(&self) -> bool {
         self.eps.is_some() || self.eps_gaap.is_some() || self.revenue.is_some()
     }
@@ -525,14 +557,25 @@ pub enum Currency {
     Sek,
 }
 
-impl From<&str> for Currency {
-    fn from(s: &str) -> Self {
+impl str::FromStr for Currency {
+    type Err = TradingViewError;
+
+    /// Parse a currency code in upper or lower case, such as `USD` or `usd`.
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
-            "EUR" | "eur" => Currency::Eur,
-            "USD" | "usd" => Currency::Usd,
-            "SEK" | "sek" => Currency::Sek,
-            _ => panic!("Unknown currency: {}", s),
+            "EUR" | "eur" => Ok(Currency::Eur),
+            "USD" | "usd" => Ok(Currency::Usd),
+            "SEK" | "sek" => Ok(Currency::Sek),
+            _ => Err(TradingViewError::UnknownCurrency(s.to_string())),
         }
+    }
+}
+
+impl TryFrom<&str> for Currency {
+    type Error = TradingViewError;
+
+    fn try_from(s: &str) -> Result<Self, Self::Error> {
+        s.parse()
     }
 }
 
@@ -575,7 +618,7 @@ impl fmt::Display for Timeframe {
             Timeframe::OneMonth => "1M",
         };
 
-        write!(f, "{}", timeframe)
+        write!(f, "{timeframe}")
     }
 }
 
@@ -587,7 +630,7 @@ impl fmt::Display for Currency {
             Currency::Sek => "SEK",
         };
 
-        write!(f, "{}", currency)
+        write!(f, "{currency}")
     }
 }
 
@@ -650,58 +693,72 @@ impl User {
     /// [`TradingViewLastPrice::is_real_time`] tells you. Intraday history is
     /// also shorter, about 6,000 to 7,500 one-minute bars. Daily history is
     /// complete.
+    #[must_use]
     pub fn anonymous() -> Self {
         Self::from_auth_token(websocket::ANONYMOUS_AUTH_TOKEN)
     }
 
+    #[must_use]
     pub fn get_id(&self) -> u32 {
         self.id
     }
 
+    #[must_use]
     pub fn get_username(&self) -> &str {
         &self.username
     }
 
+    #[must_use]
     pub fn get_reputation(&self) -> f64 {
         self.reputation
     }
 
+    #[must_use]
     pub fn get_following(&self) -> Option<u32> {
         self.following
     }
 
+    #[must_use]
     pub fn get_followers(&self) -> Option<u32> {
         self.followers
     }
 
+    #[must_use]
     pub fn is_pro(&self) -> bool {
         self.is_pro
     }
 
+    #[must_use]
     pub fn get_session_hash(&self) -> &str {
         &self.session_hash
     }
 
+    #[must_use]
     pub fn get_private_channel(&self) -> &str {
         &self.private_channel
     }
 
+    #[must_use]
     pub fn get_auth_token(&self) -> &str {
         &self.auth_token
     }
 
+    #[must_use]
     pub fn get_date_joined(&self) -> &DateTime<Utc> {
         &self.date_joined
     }
 
+    #[must_use]
     pub fn get_active_broker(&self) -> Option<&str> {
         self.active_broker.as_deref()
     }
 
+    #[must_use]
     pub fn get_session(&self) -> Option<&str> {
         self.session.as_deref()
     }
 
+    #[must_use]
     pub fn get_signature(&self) -> Option<&str> {
         self.signature.as_deref()
     }
@@ -711,7 +768,7 @@ fn deserialize_datetime_string(date_str: &str) -> anyhow::Result<DateTime<Utc>> 
     let date_str = if date_str.ends_with('Z') {
         date_str.to_string()
     } else {
-        format!("{}Z", date_str)
+        format!("{date_str}Z")
     };
 
     Ok(DateTime::parse_from_rfc3339(&date_str).map(|d| d.with_timezone(&Utc))?)
@@ -759,6 +816,9 @@ pub enum TradingViewError {
     #[error("Range must be at least 1 bar.")]
     InvalidRange,
 
+    #[error("Unknown currency: {0}")]
+    UnknownCurrency(String),
+
     #[error("reqwest error")]
     ReqwestError(#[from] reqwest::Error),
 
@@ -794,34 +854,42 @@ pub struct TradingViewLastPrice {
 }
 
 impl TradingViewLastPrice {
+    #[must_use]
     pub fn get_symbol(&self) -> &str {
         &self.symbol
     }
 
+    #[must_use]
     pub fn get_currency(&self) -> Option<&Currency> {
         self.currency.as_ref()
     }
 
+    #[must_use]
     pub fn get_price(&self) -> f64 {
         self.price
     }
 
+    #[must_use]
     pub fn get_timestamp(&self) -> Option<u64> {
         self.timestamp
     }
 
+    #[must_use]
     pub fn get_change(&self) -> f64 {
         self.change
     }
 
+    #[must_use]
     pub fn get_change_percent(&self) -> Option<f64> {
         self.change_percent
     }
 
+    #[must_use]
     pub fn get_volume(&self) -> f64 {
         self.volume
     }
 
+    #[must_use]
     pub fn get_update_mode(&self) -> Option<&UpdateMode> {
         self.update_mode.as_ref()
     }
@@ -829,6 +897,7 @@ impl TradingViewLastPrice {
     /// Whether TradingView says these quotes are real-time. False for
     /// delayed quotes and while the update mode is unknown, so a strategy
     /// can refuse to trade on anything else.
+    #[must_use]
     pub fn is_real_time(&self) -> bool {
         self.update_mode == Some(UpdateMode::RealTime)
     }
@@ -864,6 +933,7 @@ impl UpdateMode {
 
     /// How far behind the quotes are: zero when real-time, `None` for a
     /// mode this crate doesn't know.
+    #[must_use]
     pub fn get_delay(&self) -> Option<Duration> {
         match self {
             Self::RealTime => Some(Duration::ZERO),
@@ -894,6 +964,7 @@ pub struct ClientOptions {
 impl TradingView {
     const SERVER_URL: &'static str = "https://www.tradingview.com";
 
+    #[must_use]
     pub fn new(client_options: ClientOptions) -> Self {
         ensure_crypto_provider();
         TradingView {
@@ -902,6 +973,16 @@ impl TradingView {
         }
     }
 
+    /// Log in with a username and password, and store the user on this
+    /// instance for the data calls.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the request fails, TradingView rejects the
+    /// credentials ([`TradingViewError::InvalidCredentials`] or its own
+    /// message), asks for a captcha ([`TradingViewError::RecapchaRequired`])
+    /// or rate-limits the login ([`TradingViewError::TooManyRequests`]), or
+    /// the account needs a two factor code and none was given or it failed.
     pub async fn login(
         &self,
         username: &str,
@@ -925,7 +1006,7 @@ impl TradingView {
 
         let client = reqwest::Client::new();
         let res = client
-            .post(format!("{}/accounts/signin/", server_url))
+            .post(format!("{server_url}/accounts/signin/"))
             .header(
                 "User-agent",
                 self.client_options.user_agent.as_deref().unwrap_or(concat!(
@@ -935,7 +1016,7 @@ impl TradingView {
                     env!("CARGO_PKG_VERSION")
                 )),
             )
-            .header("Referer", format!("{}/", server_url))
+            .header("Referer", format!("{server_url}/"))
             .multipart(form)
             .send()
             .await?;
@@ -946,7 +1027,7 @@ impl TradingView {
             s if !s.is_success() => {
                 let error_res: Value = res.json().await?;
 
-                log::error!("Login errored with: {}", error_res);
+                log::error!("Login errored with: {error_res}");
 
                 Err(TradingViewError::AuthenticationFailed.into())
             }
@@ -956,14 +1037,12 @@ impl TradingView {
                 let session = cookies
                     .iter()
                     .find(|c| c.name() == "sessionid")
-                    .map(|cookie| cookie.value().to_string())
-                    .unwrap_or_default();
+                    .map_or_default(|cookie| cookie.value().to_string());
 
                 let signature = cookies
                     .iter()
                     .find(|c| c.name() == "sessionid_sign")
-                    .map(|cookie| cookie.value().to_string())
-                    .unwrap_or_default();
+                    .map_or_default(|cookie| cookie.value().to_string());
 
                 let user_response: Value = res.json().await?;
 
@@ -979,11 +1058,13 @@ impl TradingView {
 
                         self.user.lock().await.replace(user.clone());
 
-                        let code = match two_factor.expect("Two factor code required") {
+                        let code = match two_factor
+                            .ok_or_else(|| anyhow::anyhow!("Two factor code required"))?
+                        {
                             Either::Left(secret) => Either::Left(secret),
                             Either::Right(on_two_factor) => {
                                 let code = on_two_factor();
-                                Either::Right(TwoFactorCode(code.to_string()))
+                                Either::Right(TwoFactorCode(code))
                             }
                         };
 
@@ -1006,9 +1087,7 @@ impl TradingView {
                     return Err(TradingViewError::RawStringError(format!(
                         "{}{}",
                         error,
-                        error_code
-                            .map(|c| format!("Error code: {}", c))
-                            .unwrap_or_default()
+                        error_code.map_or_default(|c| format!("Error code: {c}"))
                     ))
                     .into());
                 }
@@ -1037,6 +1116,15 @@ impl TradingView {
         Ok(user)
     }
 
+    /// Finish a login that needs a two factor code, from a TOTP secret or a
+    /// code the user typed, and store the user on this instance.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the request fails, the code can't be generated
+    /// from the secret, or TradingView rejects the code
+    /// ([`TradingViewError::InvalidTwoFactorCode`]) or rate-limits it
+    /// ([`TradingViewError::TwoFactorCodeTooManyRequests`]).
     pub async fn two_factor(
         &self,
         code: &Either<TotpSecret, TwoFactorCode>,
@@ -1053,11 +1141,11 @@ impl TradingView {
                 .base32_key(secret)
                 .finalize()?
                 .generate()
-                .to_string(),
-            Either::Right(TwoFactorCode(code)) => code.to_string(),
+                .clone(),
+            Either::Right(TwoFactorCode(code)) => code.clone(),
         };
 
-        let form = multipart::Form::new().text("code", totp_code.to_string());
+        let form = multipart::Form::new().text("code", totp_code.clone());
 
         let session = user
             .get_session()
@@ -1067,16 +1155,13 @@ impl TradingView {
             .get_signature()
             .ok_or(TradingViewError::InvalidCredentials)?;
 
-        let session_cookie = format!("sessionid={};sessionid_sign={};", session, signature);
+        let session_cookie = format!("sessionid={session};sessionid_sign={signature};");
 
         let cookies = [HeaderValue::from_str(&session_cookie)?];
 
         let mut headers = HeaderMap::new();
         headers.insert("Cookie", cookies[0].clone());
-        headers.insert(
-            "Referer",
-            HeaderValue::from_str(&format!("{}/", server_url))?,
-        );
+        headers.insert("Referer", HeaderValue::from_str(&format!("{server_url}/"))?);
         headers.insert(
             "User-agent",
             HeaderValue::from_str(self.client_options.user_agent.as_deref().unwrap_or(concat!(
@@ -1089,7 +1174,7 @@ impl TradingView {
 
         let client = reqwest::Client::new();
         let res = client
-            .post(format!("{}/accounts/two-factor/signin/totp/", server_url))
+            .post(format!("{server_url}/accounts/two-factor/signin/totp/"))
             .headers(headers)
             .multipart(form)
             .send()
@@ -1114,7 +1199,7 @@ impl TradingView {
             s if !s.is_success() => {
                 let error_res: Value = res.json().await?;
 
-                log::error!("Two factor errored with: {}", error_res);
+                log::error!("Two factor errored with: {error_res}");
 
                 if let Some(error) = error_res.get("code") {
                     if error.as_str() == Some("2FA_invalid_credential") {
@@ -1142,7 +1227,7 @@ impl TradingView {
                 let user_response: Value = res.json().await?;
 
                 if let Some(error) = user_response.get("error") {
-                    log::error!("Two factor errored with: {}", error);
+                    log::error!("Two factor errored with: {error}");
 
                     return Err(TradingViewError::InvalidCredentials.into());
                 }
@@ -1159,10 +1244,18 @@ impl TradingView {
 
     /// Get a handle to the shared user cell, for APIs that take
     /// `Arc<Mutex<Option<User>>>` directly (e.g. [`WebSocketClient::new`]).
+    #[must_use]
     pub fn user_handle(&self) -> Arc<Mutex<Option<User>>> {
         Arc::clone(&self.user)
     }
 
+    /// Fetch the user behind a session cookie, and store it on this instance.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the request fails, the session isn't logged in
+    /// ([`TradingViewError::AuthenticationFailed`]), or the response lacks one
+    /// of the fields the user needs.
     pub async fn get_user(&self, session: &str, signature: &str) -> anyhow::Result<User> {
         let url = Url::parse(
             self.client_options
@@ -1173,7 +1266,7 @@ impl TradingView {
 
         let client = reqwest::Client::new();
 
-        let session_cookie = format!("sessionid={};sessionid_sign={};", session, signature);
+        let session_cookie = format!("sessionid={session};sessionid_sign={signature};");
 
         let cookies = [HeaderValue::from_str(&session_cookie)?];
 
@@ -1194,69 +1287,39 @@ impl TradingView {
         let response_body = response.text().await?;
 
         if response_body.contains("auth_token") {
-            let id = response_body
-                .split("id\":")
-                .nth(1)
-                .and_then(|s| s.split(',').next().and_then(|s| s.parse::<u32>().ok()))
-                .expect("ID not found when parsing user from token");
+            let body = response_body.as_str();
+            let missing =
+                |name: &str| anyhow::anyhow!("{name} not found when parsing user from token");
 
-            let username = response_body
-                .split("username\":\"")
-                .nth(1)
-                .and_then(|s| s.split('\"').next())
-                .expect("Username not found when parsing user from token")
+            let id = raw_json_field(body, "id")
+                .and_then(|s| s.parse::<u32>().ok())
+                .ok_or_else(|| missing("ID"))?;
+            let username = string_json_field(body, "username")
+                .ok_or_else(|| missing("Username"))?
                 .to_string();
-
-            let reputation = response_body
-                .split("reputation\":")
-                .nth(1)
-                .and_then(|s| s.split(',').next().and_then(|s| s.parse::<f64>().ok()))
+            let reputation = raw_json_field(body, "reputation")
+                .and_then(|s| s.parse::<f64>().ok())
                 .unwrap_or_default();
-
-            let following = response_body
-                .split("following\":")
-                .nth(1)
-                .and_then(|s| s.split(',').next().and_then(|s| s.parse::<u32>().ok()))
+            let following = raw_json_field(body, "following")
+                .and_then(|s| s.parse::<u32>().ok())
                 .unwrap_or_default();
-
-            let followers = response_body
-                .split("followers\":")
-                .nth(1)
-                .and_then(|s| s.split(',').next().and_then(|s| s.parse::<u32>().ok()))
+            let followers = raw_json_field(body, "followers")
+                .and_then(|s| s.parse::<u32>().ok())
                 .unwrap_or_default();
-
-            let is_pro = response_body
-                .split("is_pro\":")
-                .nth(1)
-                .and_then(|s| s.split(',').next().and_then(|s| s.parse::<bool>().ok()))
-                .expect("is_pro not found when parsing user from token");
-
-            let session_hash = response_body
-                .split("session_hash\":\"")
-                .nth(1)
-                .and_then(|s| s.split('\"').next())
-                .expect("session_hash not found when parsing user from token")
+            let is_pro = raw_json_field(body, "is_pro")
+                .and_then(|s| s.parse::<bool>().ok())
+                .ok_or_else(|| missing("is_pro"))?;
+            let session_hash = string_json_field(body, "session_hash")
+                .ok_or_else(|| missing("session_hash"))?
                 .to_string();
-
-            let private_channel = response_body
-                .split("private_channel\":\"")
-                .nth(1)
-                .and_then(|s| s.split('\"').next())
-                .expect("private_channel not found when parsing user from token")
+            let private_channel = string_json_field(body, "private_channel")
+                .ok_or_else(|| missing("private_channel"))?
                 .to_string();
-
-            let auth_token = response_body
-                .split("auth_token\":\"")
-                .nth(1)
-                .and_then(|s| s.split('\"').next())
-                .expect("auth_token not found when parsing user from token")
+            let auth_token = string_json_field(body, "auth_token")
+                .ok_or_else(|| missing("auth_token"))?
                 .to_string();
-
-            let date_joined = response_body
-                .split("date_joined\":\"")
-                .nth(1)
-                .and_then(|s| s.split('\"').next())
-                .expect("date_joined not found when parsing user from token")
+            let date_joined = string_json_field(body, "date_joined")
+                .ok_or_else(|| missing("date_joined"))?
                 .to_string();
 
             let user = User {
@@ -1287,6 +1350,13 @@ impl TradingView {
         }
     }
 
+    /// Stream the last price of each symbol, reconnecting with backoff when
+    /// the connection drops.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TradingViewError::AuthenticationFailed`] when nobody is logged
+    /// in. Connection failures after that are retried inside the stream.
     pub async fn subscribe_to_symbols(
         &self,
         ticker_symbols: &[TickerSymbol],
@@ -1365,6 +1435,12 @@ impl TradingView {
     /// `range` must be at least 1 ([`TradingViewError::InvalidRange`]).
     /// This is checked before connecting. An empty `ticker_symbols` returns
     /// an empty map without connecting.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TradingViewError::InvalidRange`] for a `range` of 0, and an
+    /// error when nobody is logged in or connecting or authenticating fails.
+    /// Errors for a single symbol are in its map entry instead.
     pub async fn historical_data(
         &self,
         ticker_symbols: &[TickerSymbol],
@@ -1397,6 +1473,11 @@ impl TradingView {
     ///
     /// Works without logging in: TradingView shows visitors the same
     /// earnings history.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when connecting or authenticating fails. Errors for a
+    /// single symbol are in its map entry instead.
     pub async fn earnings(
         &self,
         ticker_symbols: &[TickerSymbol],
@@ -1411,6 +1492,13 @@ impl TradingView {
             .await
     }
 
+    /// Stream each symbol's instrument details, such as its exchange,
+    /// currency and session times.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when nobody is logged in or connecting or sending the
+    /// request fails.
     pub async fn fetch_instruments(
         &self,
         ticker_symbols: &[TickerSymbol],
@@ -1425,7 +1513,7 @@ impl TradingView {
 
         let target_tickers: HashSet<_> = ticker_symbols
             .iter()
-            .map(|ticker| ticker.symbol.to_string())
+            .map(|ticker| ticker.symbol.clone())
             .collect();
 
         let mut number_of_errors = 0;
@@ -1434,7 +1522,7 @@ impl TradingView {
             while yielded_tickers.len() < target_tickers.len() {
                 if let Some(Ok(tv_packet)) = data.next().await {
                     if tv_packet.packet_type == "qsd" {
-                        for item in tv_packet.data.as_ref().unwrap() {
+                        for item in tv_packet.data.iter().flatten() {
                             if item
                                 .as_object()
                                 .and_then(|o| o.get("s"))
@@ -1455,7 +1543,7 @@ impl TradingView {
                                             {
                                                 Ok(mut instrument) => {
                                                     // Manually set the ticker symbol after deserialization
-                                                    instrument.ticker_symbol = ticker.to_string();
+                                                    instrument.ticker_symbol = ticker.clone();
 
                                                     // Only yield if we haven't yielded this ticker yet
                                                     if !yielded_tickers.contains(&ticker) {
@@ -1471,8 +1559,7 @@ impl TradingView {
                                                 }
                                                 Err(e) => {
                                                     log::debug!(
-                                                        "Failed to deserialize instrument data: {}",
-                                                        e
+                                                        "Failed to deserialize instrument data: {e}"
                                                     );
                                                     number_of_errors += 1;
 
@@ -1506,12 +1593,13 @@ impl TradingView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyhow::Context;
     use httpmock::Method::POST;
     use httpmock::MockServer;
     use serde_json::json;
 
     #[tokio::test]
-    async fn test_historical_data_rejects_zero_range() {
+    async fn test_historical_data_rejects_zero_range() -> anyhow::Result<()> {
         let tv = TradingView::new(ClientOptions::builder().build());
         tv.provide_user(User::from_auth_token("token")).await;
         let tickers = [TickerSymbol::builder()
@@ -1522,25 +1610,27 @@ mod tests {
         let err = tv
             .historical_data(&tickers, Timeframe::FifteenMinutes, 0)
             .await
-            .unwrap_err();
+            .err()
+            .context("a zero range should fail")?;
 
         assert!(matches!(
             err.downcast_ref::<TradingViewError>(),
             Some(TradingViewError::InvalidRange)
         ));
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_historical_data_empty_symbols() {
+    async fn test_historical_data_empty_symbols() -> anyhow::Result<()> {
         // No user: proves we return before trying to connect.
         let tv = TradingView::new(ClientOptions::builder().build());
 
         let data = tv
             .historical_data(&[], Timeframe::FifteenMinutes, 10)
-            .await
-            .unwrap();
+            .await?;
 
         assert!(data.is_empty());
+        Ok(())
     }
 
     #[test]
@@ -1550,8 +1640,8 @@ mod tests {
             data: Some(vec![
                 json!("cs_session"),
                 json!({"$prices": {"node": "x", "s": [
-                    {"i": 0, "v": [1782981400.0, 1.0, 2.0, 0.5, 1.5, 100.0]},
-                    {"i": 1, "v": [1782981700.0, 1.5, 2.5, 1.0, 2.0, 200.0]},
+                    {"i": 0, "v": [1_782_981_400.0, 1.0, 2.0, 0.5, 1.5, 100.0]},
+                    {"i": 1, "v": [1_782_981_700.0, 1.5, 2.5, 1.0, 2.0, 200.0]},
                 ]}}),
             ]),
         };
@@ -1559,13 +1649,13 @@ mod tests {
         let bars = parse_timescale_update(&packet);
 
         assert_eq!(bars.len(), 2);
-        assert_eq!(bars[0].get_timestamp(), 1782981400);
+        assert_eq!(bars[0].get_timestamp(), 1_782_981_400);
         assert_eq!(bars[0].get_open(), 1.0);
         assert_eq!(bars[0].get_high(), 2.0);
         assert_eq!(bars[0].get_low(), 0.5);
         assert_eq!(bars[0].get_close(), 1.5);
         assert_eq!(bars[0].get_volume(), 100.0);
-        assert_eq!(bars[1].get_timestamp(), 1782981700);
+        assert_eq!(bars[1].get_timestamp(), 1_782_981_700);
     }
 
     #[test]
@@ -1587,10 +1677,10 @@ mod tests {
             data: Some(vec![
                 json!("cs_session"),
                 json!({"st1": {"st": [
-                    {"i": 1472, "v": [1793629800.0, 2.0991, 1.989362, 1790726400.0,
-                                      1793577600000.0, 2.1, 113404.175215, 114477.0, 22.0]},
-                    {"i": 1536, "v": [1801751400.0, 1e100, 2.899135, 1798675200.0,
-                                      1801699200000.0, 1e100, 156172.60167, 1e100, 10.0]},
+                    {"i": 1472, "v": [1_793_629_800.0, 2.0991, 1.989_362, 1_790_726_400.0,
+                                      1_793_577_600_000.0, 2.1, 113_404.175_215, 114_477.0, 22.0]},
+                    {"i": 1536, "v": [1_801_751_400.0, 1e100, 2.899_135, 1_798_675_200.0,
+                                      1_801_699_200_000.0, 1e100, 156_172.601_67, 1e100, 10.0]},
                 ]}}),
             ]),
         };
@@ -1599,21 +1689,21 @@ mod tests {
         assert_eq!(reports.len(), 2);
 
         let released = &reports[0];
-        assert_eq!(released.get_release_date(), 1793577600);
-        assert_eq!(released.get_fiscal_period_end(), 1790726400);
+        assert_eq!(released.get_release_date(), 1_793_577_600);
+        assert_eq!(released.get_fiscal_period_end(), 1_790_726_400);
         assert_eq!(released.get_eps(), Some(2.1));
-        assert_eq!(released.get_eps_estimate(), Some(1.989362));
+        assert_eq!(released.get_eps_estimate(), Some(1.989_362));
         assert_eq!(released.get_eps_gaap(), Some(2.0991));
-        assert_eq!(released.get_revenue(), Some(114477.0));
-        assert_eq!(released.get_revenue_estimate(), Some(113404.175215));
+        assert_eq!(released.get_revenue(), Some(114_477.0));
+        assert_eq!(released.get_revenue_estimate(), Some(113_404.175_215));
         assert!(released.is_released());
 
         let upcoming = &reports[1];
-        assert_eq!(upcoming.get_release_date(), 1801699200);
+        assert_eq!(upcoming.get_release_date(), 1_801_699_200);
         assert_eq!(upcoming.get_eps(), None);
         assert_eq!(upcoming.get_eps_gaap(), None);
         assert_eq!(upcoming.get_revenue(), None);
-        assert_eq!(upcoming.get_eps_estimate(), Some(2.899135));
+        assert_eq!(upcoming.get_eps_estimate(), Some(2.899_135));
         assert!(!upcoming.is_released());
     }
 
@@ -1631,34 +1721,35 @@ mod tests {
             ]),
         };
 
-        assert!(parse_earnings(&packet, "st1").is_empty());
+        assert_eq!(parse_earnings(&packet, "st1"), [] as [Earnings; 0]);
         assert_eq!(parse_earnings(&packet, "st2").len(), 1);
-        assert!(parse_earnings(&packet, "st3").is_empty());
+        assert_eq!(parse_earnings(&packet, "st3"), [] as [Earnings; 0]);
     }
 
     #[test]
-    fn test_parse_last_price_plain_symbol() {
+    fn test_parse_last_price_plain_symbol() -> anyhow::Result<()> {
         let packet = TradingViewPacket {
             packet_type: "qsd".to_string(),
             data: Some(vec![
                 json!("xs_session"),
                 json!({"n": "CME_MINI:ES1!", "s": "ok",
                        "v": {"lp": 5000.25, "ch": 1.5, "chp": 0.03,
-                             "lp_time": 1782981440, "volume": 123.0}}),
+                             "lp_time": 1_782_981_440, "volume": 123.0}}),
             ]),
         };
-        let price = parse_last_price(packet, &mut HashMap::new()).expect("should parse");
+        let price = parse_last_price(packet, &mut HashMap::new()).context("should parse")?;
         assert_eq!(price.symbol, "CME_MINI:ES1!");
         assert_eq!(price.currency, None);
         assert_eq!(price.price, 5000.25);
         assert_eq!(price.change, 1.5);
         assert_eq!(price.change_percent, Some(0.03));
-        assert_eq!(price.timestamp, Some(1782981440));
+        assert_eq!(price.timestamp, Some(1_782_981_440));
         assert_eq!(price.volume, 123.0);
+        Ok(())
     }
 
     #[test]
-    fn test_parse_last_price_update_mode() {
+    fn test_parse_last_price_update_mode() -> anyhow::Result<()> {
         // As seen live for a visitor: the mode can arrive before the first
         // price and is carried over to later updates.
         let key = "={\"currency-id\":\"USD\",\"symbol\":\"CME_MINI:NQ1!\"}";
@@ -1671,7 +1762,7 @@ mod tests {
             quote_packet(key, json!({"lp": 25126.5, "ch": 1.0})),
             &mut quotes,
         )
-        .expect("should parse");
+        .context("should parse")?;
         assert_eq!(price.get_update_mode(), Some(&UpdateMode::Delayed(600)));
         assert!(!price.is_real_time());
 
@@ -1679,19 +1770,21 @@ mod tests {
             quote_packet(key, json!({"lp": 25127.0, "update_mode": "streaming"})),
             &mut quotes,
         )
-        .expect("should parse");
+        .context("should parse")?;
         assert!(price.is_real_time());
+        Ok(())
     }
 
     #[test]
-    fn test_parse_last_price_without_update_mode_is_not_real_time() {
+    fn test_parse_last_price_without_update_mode_is_not_real_time() -> anyhow::Result<()> {
         let price = parse_last_price(
             quote_packet("NASDAQ:AAPL", json!({"lp": 200.0, "ch": 1.0})),
             &mut HashMap::new(),
         )
-        .expect("should parse");
+        .context("should parse")?;
         assert_eq!(price.get_update_mode(), None);
         assert!(!price.is_real_time());
+        Ok(())
     }
 
     #[test]
@@ -1725,91 +1818,136 @@ mod tests {
         assert!(!user.is_pro());
     }
 
+    #[test]
+    fn test_currency_from_str() {
+        assert_eq!("USD".parse::<Currency>().ok(), Some(Currency::Usd));
+        assert_eq!(Currency::try_from("sek").ok(), Some(Currency::Sek));
+        assert!(matches!(
+            "GBP".parse::<Currency>(),
+            Err(TradingViewError::UnknownCurrency(code)) if code == "GBP"
+        ));
+    }
+
+    #[test]
+    fn test_whole_number() {
+        let number = |value: Value| whole_number(Some(&value));
+        assert_eq!(number(json!(1_797_431_400.0)), Some(1_797_431_400));
+        assert_eq!(number(json!(1_797_431_400)), Some(1_797_431_400));
+        assert_eq!(number(json!(0.0)), Some(0));
+        assert_eq!(number(json!(1.5)), None);
+        assert_eq!(number(json!(-1.0)), None);
+        assert_eq!(number(json!(1e100)), None);
+        assert_eq!(number(json!("1")), None);
+        assert_eq!(whole_number(None), None);
+    }
+
+    #[test]
+    fn test_json_field_helpers() {
+        let body = r#"{"user":{"id":12345,"username":"someone","reputation":1.5,"is_pro":false,"session_hash":"abc","auth_token":"tok","date_joined":"2020-01-01T00:00:00"}}"#;
+        assert_eq!(raw_json_field(body, "id"), Some("12345"));
+        assert_eq!(raw_json_field(body, "reputation"), Some("1.5"));
+        assert_eq!(raw_json_field(body, "is_pro"), Some("false"));
+        assert_eq!(string_json_field(body, "username"), Some("someone"));
+        assert_eq!(string_json_field(body, "auth_token"), Some("tok"));
+        assert_eq!(
+            string_json_field(body, "date_joined"),
+            Some("2020-01-01T00:00:00")
+        );
+        assert_eq!(raw_json_field(body, "followers"), None);
+        assert_eq!(string_json_field(body, "private_channel"), None);
+    }
+
     fn quote_packet(key: &str, values: Value) -> TradingViewPacket {
+        let mut entry = json!({"n": key, "s": "ok"});
+        entry["v"] = values;
         TradingViewPacket {
             packet_type: "qsd".to_string(),
-            data: Some(vec![
-                json!("xs_session"),
-                json!({"n": key, "s": "ok", "v": values}),
-            ]),
+            data: Some(vec![json!("xs_session"), entry]),
         }
     }
 
     #[test]
-    fn test_parse_last_price_closed_market_snapshot_keeps_trade_time() {
+    fn test_parse_last_price_closed_market_snapshot_keeps_trade_time() -> anyhow::Result<()> {
         // As seen live for CME_MINI:NQ1! on a weekend: the last trade time
         // arrives on its own, then a snapshot with the price but no lp_time.
         let key = "={\"currency-id\":\"USD\",\"symbol\":\"CME_MINI:NQ1!\"}";
         let mut quotes = HashMap::new();
 
-        let time_only = quote_packet(key, json!({"lp_time": 1795211940, "minute_loaded": true}));
+        let time_only = quote_packet(
+            key,
+            json!({"lp_time": 1_795_211_940, "minute_loaded": true}),
+        );
         assert!(parse_last_price(time_only, &mut quotes).is_none());
 
         let snapshot = quote_packet(
             key,
-            json!({"lp": 25126.5, "ch": -1473.75, "volume": 1360288.0, "description": "NQ"}),
+            json!({"lp": 25126.5, "ch": -1473.75, "volume": 1_360_288.0, "description": "NQ"}),
         );
-        let price = parse_last_price(snapshot, &mut quotes).expect("should parse");
+        let price = parse_last_price(snapshot, &mut quotes).context("should parse")?;
         assert_eq!(price.price, 25126.5);
-        assert_eq!(price.timestamp, Some(1795211940));
-        assert_eq!(price.volume, 1360288.0);
+        assert_eq!(price.timestamp, Some(1_795_211_940));
+        assert_eq!(price.volume, 1_360_288.0);
+        Ok(())
     }
 
     #[test]
-    fn test_parse_last_price_without_trade_time_has_none() {
+    fn test_parse_last_price_without_trade_time_has_none() -> anyhow::Result<()> {
         let snapshot = quote_packet("CME_MINI:NQ1!", json!({"lp": 25126.5, "ch": -1473.75}));
-        let price = parse_last_price(snapshot, &mut HashMap::new()).expect("should parse");
+        let price = parse_last_price(snapshot, &mut HashMap::new()).context("should parse")?;
         assert_eq!(price.timestamp, None);
+        Ok(())
     }
 
     #[test]
-    fn test_parse_last_price_merges_partial_updates() {
+    fn test_parse_last_price_merges_partial_updates() -> anyhow::Result<()> {
         let key = "COINBASE:BTCUSD";
         let mut quotes = HashMap::new();
 
         let full = quote_packet(
             key,
-            json!({"lp": 60505.0, "ch": 419.0, "lp_time": 1795379252, "volume": 7206.0}),
+            json!({"lp": 60505.0, "ch": 419.0, "lp_time": 1_795_379_252, "volume": 7206.0}),
         );
-        parse_last_price(full, &mut quotes).expect("should parse");
+        parse_last_price(full, &mut quotes).context("should parse")?;
 
         // A new price within the same second carries no lp_time or volume.
         let price_only = quote_packet(key, json!({"lp": 60508.48, "ch": 422.48}));
-        let price = parse_last_price(price_only, &mut quotes).expect("should parse");
+        let price = parse_last_price(price_only, &mut quotes).context("should parse")?;
         assert_eq!(price.price, 60508.48);
-        assert_eq!(price.timestamp, Some(1795379252));
+        assert_eq!(price.timestamp, Some(1_795_379_252));
         assert_eq!(price.volume, 7206.0);
 
         // A trade at an unchanged price only moves lp_time and volume.
-        let trade_only = quote_packet(key, json!({"lp_time": 1795379255, "volume": 7207.0}));
-        let price = parse_last_price(trade_only, &mut quotes).expect("should parse");
+        let trade_only = quote_packet(key, json!({"lp_time": 1_795_379_255, "volume": 7207.0}));
+        let price = parse_last_price(trade_only, &mut quotes).context("should parse")?;
         assert_eq!(price.price, 60508.48);
         assert_eq!(price.change, 422.48);
-        assert_eq!(price.timestamp, Some(1795379255));
+        assert_eq!(price.timestamp, Some(1_795_379_255));
         assert_eq!(price.volume, 7207.0);
 
         // Bid/ask changes aren't trades.
         let bid_ask = quote_packet(key, json!({"bid": 60500.0, "ask": 60510.0}));
         assert!(parse_last_price(bid_ask, &mut quotes).is_none());
+        Ok(())
     }
 
     #[test]
-    fn test_parse_last_price_keeps_currencies_apart() {
+    fn test_parse_last_price_keeps_currencies_apart() -> anyhow::Result<()> {
         let usd = "={\"currency-id\":\"USD\",\"symbol\":\"CME_MINI:NQ1!\"}";
         let eur = "={\"currency-id\":\"EUR\",\"symbol\":\"CME_MINI:NQ1!\"}";
         let mut quotes = HashMap::new();
 
-        let usd_time = quote_packet(usd, json!({"lp_time": 1795211940}));
+        let usd_time = quote_packet(usd, json!({"lp_time": 1_795_211_940}));
         parse_last_price(usd_time, &mut quotes);
 
         let eur_snapshot = quote_packet(eur, json!({"lp": 21500.0, "ch": -1200.0}));
-        let price = parse_last_price(eur_snapshot, &mut quotes).expect("should parse");
+        let price = parse_last_price(eur_snapshot, &mut quotes).context("should parse")?;
         assert_eq!(price.currency, Some(Currency::Eur));
         assert_eq!(price.timestamp, None);
+        Ok(())
     }
 
     #[test]
-    fn test_parse_last_price_json_symbol_key() {
+    fn test_parse_last_price_json_symbol_key() -> anyhow::Result<()> {
         let packet = TradingViewPacket {
             packet_type: "qdm".to_string(),
             data: Some(vec![
@@ -1818,10 +1956,11 @@ mod tests {
                        "s": "ok", "v": {"lp": 63012.5, "ch": -12.25}}),
             ]),
         };
-        let price = parse_last_price(packet, &mut HashMap::new()).expect("should parse");
+        let price = parse_last_price(packet, &mut HashMap::new()).context("should parse")?;
         assert_eq!(price.symbol, "COINBASE:BTCUSD");
         assert_eq!(price.currency, Some(Currency::Usd));
         assert_eq!(price.volume, 0.0);
+        Ok(())
     }
 
     #[test]
@@ -1871,7 +2010,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_login_user() {
+    async fn test_login_user() -> anyhow::Result<()> {
         let server = MockServer::start();
 
         server.mock(|when, then| {
@@ -1900,7 +2039,7 @@ mod tests {
                 .server(Some(server.url("")))
                 .build(),
         );
-        let user = tv.login("username", "password", false, None).await.unwrap();
+        let user = tv.login("username", "password", false, None).await?;
 
         assert_eq!(user.id, 123);
         assert_eq!(user.username, "test");
@@ -1910,10 +2049,11 @@ mod tests {
         assert_eq!(user.session_hash, "ijkl");
         assert_eq!(user.private_channel, "mnop");
         assert_eq!(user.auth_token, "qrst");
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_login_user_without_profile_fields() {
+    async fn test_login_user_without_profile_fields() -> anyhow::Result<()> {
         let server = MockServer::start();
 
         // TradingView stopped sending `reputation`, which failed every login.
@@ -1936,16 +2076,17 @@ mod tests {
                 .server(Some(server.url("")))
                 .build(),
         );
-        let user = tv.login("username", "password", false, None).await.unwrap();
+        let user = tv.login("username", "password", false, None).await?;
 
         assert_eq!(user.reputation, 0.0);
         assert!(!user.is_pro);
         assert_eq!(user.auth_token, "qrst");
         assert_eq!(user.session, Some("abcd".to_string()));
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_login_user_error() {
+    async fn test_login_user_error() -> anyhow::Result<()> {
         let server = MockServer::start();
 
         // Simulate an incorrect username or password error
@@ -1966,12 +2107,13 @@ mod tests {
         .await;
         assert!(result.is_err());
 
-        let err = result.err().unwrap();
-        assert_eq!(format!("{}", err), "Invalid username or password.");
+        let err = result.err().context("login should fail")?;
+        assert_eq!(format!("{err}"), "Invalid username or password.");
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_login_user_missing_cookies() {
+    async fn test_login_user_missing_cookies() -> anyhow::Result<()> {
         // Create a mock server
         let server = MockServer::start();
 
@@ -2004,13 +2146,14 @@ mod tests {
 
         // Missing cookies are tolerated: the user parses, session and
         // signature default to empty strings (socket auth uses auth_token).
-        let user = result.expect("login should succeed without cookies");
+        let user = result.context("login should succeed without cookies")?;
         assert_eq!(user.get_session(), Some(""));
         assert_eq!(user.get_signature(), Some(""));
+        Ok(())
     }
 
     #[test]
-    fn test_deserialize_datetime() {
+    fn test_deserialize_datetime() -> anyhow::Result<()> {
         let json = r#"{
             "id": 123,
             "username": "test",
@@ -2024,12 +2167,12 @@ mod tests {
             "date_joined": "2022-02-28T06:16:18.735255"
         }"#;
 
-        let expected_datetime = DateTime::parse_from_rfc3339("2022-02-28T06:16:18.735255Z")
-            .unwrap()
-            .with_timezone(&Utc);
+        let expected_datetime =
+            DateTime::parse_from_rfc3339("2022-02-28T06:16:18.735255Z")?.with_timezone(&Utc);
 
-        let user = serde_json::from_str::<User>(json).unwrap();
+        let user = serde_json::from_str::<User>(json)?;
 
         assert_eq!(user.date_joined, expected_datetime);
+        Ok(())
     }
 }

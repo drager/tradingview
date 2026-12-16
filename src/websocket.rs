@@ -39,6 +39,8 @@ const CONNECT_MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
 const MAX_CONCURRENT_CHART_SESSIONS: usize = 10;
 /// Fail outstanding chart sessions if the socket stays silent this long.
 const CHART_SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+/// The token TradingView's own charts send for a visitor who isn't logged in.
+const ANONYMOUS_AUTH_TOKEN: &str = "unauthorized_user_token";
 
 type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
@@ -212,33 +214,43 @@ pub struct WebSocketClient {
 impl WebSocketClient {
     /// Create a new instance of the WebSocketClient struct
     pub async fn new(user: Arc<Mutex<Option<User>>>) -> anyhow::Result<Self> {
-        crate::ensure_crypto_provider();
-        let user = user.lock().await.clone();
+        let user = user
+            .lock()
+            .await
+            .clone()
+            .ok_or_else(|| anyhow!("User not logged in"))?;
 
-        match user {
-            None => Err(anyhow::anyhow!("User not logged in")),
-            Some(user) => {
-                let ws_stream = Self::connect(&user).await?;
-
-                let (write_stream, read_stream) = ws_stream.split();
-
-                let session_id = generate_session_id("xs");
-
-                Ok(Self {
-                    read_stream,
-                    write_stream,
-                    session_id,
-                    user: Arc::new(Mutex::new(Some(user))),
-                })
-            }
-        }
+        Self::open(Some(user)).await
     }
 
-    fn build_request(user: &User) -> anyhow::Result<Request> {
+    /// Like [`Self::new`], but connects as a visitor when nobody is logged
+    /// in. Only for data TradingView shows visitors unchanged, such as
+    /// earnings: a visitor's prices are delayed.
+    pub async fn new_or_anonymous(user: Arc<Mutex<Option<User>>>) -> anyhow::Result<Self> {
+        let user = user.lock().await.clone();
+
+        Self::open(user).await
+    }
+
+    async fn open(user: Option<User>) -> anyhow::Result<Self> {
+        crate::ensure_crypto_provider();
+        let ws_stream = Self::connect(user.as_ref().is_some_and(|user| user.is_pro)).await?;
+
+        let (write_stream, read_stream) = ws_stream.split();
+
+        Ok(Self {
+            read_stream,
+            write_stream,
+            session_id: generate_session_id("xs"),
+            user: Arc::new(Mutex::new(user)),
+        })
+    }
+
+    fn build_request(is_pro: bool) -> anyhow::Result<Request> {
         let mut request = Url::parse(&format!(
             "wss://{}.tradingview.com/socket.io/websocket?type=chart",
             // TODO: More types? Premium?
-            if user.is_pro { "prodata" } else { "data" }
+            if is_pro { "prodata" } else { "data" }
         ))?
         .into_client_request()?;
 
@@ -262,11 +274,11 @@ impl WebSocketClient {
 
     /// Open the socket, backing off and retrying when TradingView rejects
     /// the handshake with 429 (it rate-limits new connections per IP).
-    async fn connect(user: &User) -> anyhow::Result<WsStream> {
+    async fn connect(is_pro: bool) -> anyhow::Result<WsStream> {
         let mut backoff = CONNECT_INITIAL_BACKOFF;
         let mut attempt = 1;
         loop {
-            match connect_async(Self::build_request(user)?).await {
+            match connect_async(Self::build_request(is_pro)?).await {
                 Ok((ws_stream, _)) => return Ok(ws_stream),
                 Err(tungstenite::Error::Http(response))
                     if response.status() == StatusCode::TOO_MANY_REQUESTS
@@ -606,8 +618,7 @@ impl WebSocketClient {
                     .lock()
                     .await
                     .clone()
-                    .map(|user| user.auth_token)
-                    .unwrap_or_default(),
+                    .map_or_else(|| ANONYMOUS_AUTH_TOKEN.to_owned(), |user| user.auth_token),
             )]),
         };
         let msg = format_ws_packet(&Either::Left(packet));

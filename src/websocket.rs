@@ -17,7 +17,7 @@ use std::str;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpStream;
-use tokio::time::{sleep, timeout};
+use tokio::time::{sleep, timeout_at, Instant};
 use tokio_tungstenite::tungstenite;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::handshake::client::Request;
@@ -40,6 +40,11 @@ const CONNECT_MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
 const MAX_CONCURRENT_CHART_SESSIONS: usize = 10;
 /// Fail outstanding chart sessions if the socket stays silent this long.
 const CHART_SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Fail one chart session that hasn't finished this long after it was
+/// started. Heartbeats and other sessions' packets keep the socket from
+/// going idle, so without this a session that never gets its completion or
+/// error packet would hold up the batch forever.
+const CHART_SESSION_TIMEOUT: Duration = Duration::from_secs(60);
 /// TradingView's built-in study behind the earnings markers on its charts.
 /// A wrong version fails each symbol with a `study_error`.
 const EARNINGS_STUDY: &str = "Earnings@tv-basicstudies-148";
@@ -100,6 +105,19 @@ pub(crate) fn dedupe_symbols<K: Eq + Hash>(
         }
     }
     unique
+}
+
+/// Ids of the chart sessions in `in_flight` whose deadline is at or before
+/// `now`.
+fn expired_sessions<S>(
+    in_flight: &HashMap<String, (TickerSymbol, Instant, S)>,
+    now: Instant,
+) -> Vec<String> {
+    in_flight
+        .iter()
+        .filter(|(_, (_, deadline, _))| *deadline <= now)
+        .map(|(chart_session, _)| chart_session.clone())
+        .collect()
 }
 
 fn parse_ws_packet(data: &str) -> anyhow::Result<Vec<Either<TradingViewPacket, i32>>> {
@@ -479,8 +497,9 @@ impl WebSocketClient {
     /// folds each packet of that session into its state, and the session is
     /// done when a `completed` packet arrives, at which point `finish` turns
     /// the state into the result. A `symbol_error`, `series_error` or
-    /// `study_error` fails only that symbol. A dropped or silent socket fails
-    /// every symbol that hasn't finished.
+    /// `study_error` fails only that symbol, and so does a session still
+    /// unfinished `CHART_SESSION_TIMEOUT` after it was started. A dropped or
+    /// silent socket fails every symbol that hasn't finished.
     async fn run_chart_sessions<S: Default, R>(
         &mut self,
         what: &str,
@@ -492,11 +511,14 @@ impl WebSocketClient {
     ) -> HashMap<TickerSymbol, anyhow::Result<R>> {
         let mut queue: VecDeque<TickerSymbol> =
             dedupe_symbols(ticker_symbols, TickerSymbol::clone).into();
-        // Chart session id -> symbol and its state so far.
-        let mut in_flight: HashMap<String, (TickerSymbol, S)> = HashMap::new();
+        // Chart session id -> symbol, its deadline and its state so far.
+        let mut in_flight: HashMap<String, (TickerSymbol, Instant, S)> = HashMap::new();
         let mut results = HashMap::new();
 
         let failure = 'sessions: loop {
+            self.fail_expired_sessions(what, &mut in_flight, &mut results)
+                .await;
+
             while in_flight.len() < MAX_CONCURRENT_CHART_SESSIONS {
                 let Some(symbol) = queue.pop_front() else {
                     break;
@@ -508,25 +530,20 @@ impl WebSocketClient {
                         break 'sessions Some(format!("Failed to request {what}: {e}"));
                     }
                 }
-                in_flight.insert(chart_session, (symbol, S::default()));
+                in_flight.insert(
+                    chart_session,
+                    (symbol, Instant::now() + CHART_SESSION_TIMEOUT, S::default()),
+                );
             }
             if in_flight.is_empty() {
                 break None;
             }
 
-            let text = match timeout(CHART_SESSION_IDLE_TIMEOUT, self.read_stream.next()).await {
-                Ok(Some(Ok(Message::Text(text)))) => text,
-                Ok(Some(Ok(Message::Close(reason)))) => {
-                    break Some(format!("WebSocket closed by server: {reason:?}"));
-                }
-                Ok(Some(Ok(_))) => continue,
-                Ok(Some(Err(e))) => break Some(format!("Error reading WebSocket message: {e}")),
-                Ok(None) => break Some("WebSocket stream ended".to_owned()),
-                Err(_) => {
-                    break Some(format!(
-                        "Timed out after {CHART_SESSION_IDLE_TIMEOUT:?} waiting for {what}"
-                    ));
-                }
+            let session_deadline = in_flight.values().map(|(_, deadline, _)| *deadline).min();
+            let text = match self.read_chart_text(what, session_deadline).await {
+                Ok(Some(text)) => text,
+                Ok(None) => continue,
+                Err(reason) => break Some(reason),
             };
 
             let packets = match parse_ws_packet(&text) {
@@ -562,7 +579,7 @@ impl WebSocketClient {
 
                 match packet.packet_type.as_str() {
                     "symbol_error" | "series_error" | "study_error" => {
-                        if let Some((symbol, _)) = in_flight.remove(&chart_session) {
+                        if let Some((symbol, _, _)) = in_flight.remove(&chart_session) {
                             log::warn!("Request for {what} for {symbol:?} failed: {packet:?}");
                             results.insert(
                                 symbol,
@@ -572,13 +589,13 @@ impl WebSocketClient {
                         }
                     }
                     packet_type if packet_type == completed => {
-                        if let Some((symbol, state)) = in_flight.remove(&chart_session) {
+                        if let Some((symbol, _, state)) = in_flight.remove(&chart_session) {
                             results.insert(symbol, Ok(finish(state)));
                             self.end_chart_session(&chart_session).await;
                         }
                     }
                     _ => {
-                        if let Some((_, state)) = in_flight.get_mut(&chart_session) {
+                        if let Some((_, _, state)) = in_flight.get_mut(&chart_session) {
                             collect(&packet, state);
                         }
                     }
@@ -590,7 +607,7 @@ impl WebSocketClient {
             log::error!("Request for {what} aborted: {reason}");
             for symbol in in_flight
                 .into_values()
-                .map(|(symbol, _)| symbol)
+                .map(|(symbol, _, _)| symbol)
                 .chain(queue)
             {
                 results.insert(symbol, Err(anyhow!("{reason}")));
@@ -598,6 +615,60 @@ impl WebSocketClient {
         }
 
         results
+    }
+
+    /// Fail every session in `in_flight` that is past its deadline, and
+    /// end it on the server.
+    async fn fail_expired_sessions<S, R>(
+        &mut self,
+        what: &str,
+        in_flight: &mut HashMap<String, (TickerSymbol, Instant, S)>,
+        results: &mut HashMap<TickerSymbol, anyhow::Result<R>>,
+    ) {
+        for chart_session in expired_sessions(in_flight, Instant::now()) {
+            if let Some((symbol, _, _)) = in_flight.remove(&chart_session) {
+                log::warn!(
+                    "Request for {what} for {symbol:?} timed out after {CHART_SESSION_TIMEOUT:?}"
+                );
+                results.insert(
+                    symbol,
+                    Err(anyhow!(
+                        "Timed out after {CHART_SESSION_TIMEOUT:?} waiting for {what}"
+                    )),
+                );
+                self.end_chart_session(&chart_session).await;
+            }
+        }
+    }
+
+    /// Read the next text frame for `run_chart_sessions`. Gives up at
+    /// `session_deadline`, or when the socket stays silent for
+    /// `CHART_SESSION_IDLE_TIMEOUT`, whichever comes first.
+    ///
+    /// `Ok(None)` means there is nothing to handle: a frame that isn't text,
+    /// or a session deadline that passed. `Err` gives the reason the socket
+    /// can't be used any more, which fails every unfinished session.
+    async fn read_chart_text(
+        &mut self,
+        what: &str,
+        session_deadline: Option<Instant>,
+    ) -> Result<Option<tungstenite::Utf8Bytes>, String> {
+        let idle_deadline = Instant::now() + CHART_SESSION_IDLE_TIMEOUT;
+        let read_deadline = session_deadline.map_or(idle_deadline, |d| d.min(idle_deadline));
+
+        match timeout_at(read_deadline, self.read_stream.next()).await {
+            Ok(Some(Ok(Message::Text(text)))) => Ok(Some(text)),
+            Ok(Some(Ok(Message::Close(reason)))) => {
+                Err(format!("WebSocket closed by server: {reason:?}"))
+            }
+            Ok(Some(Ok(_))) => Ok(None),
+            Ok(Some(Err(e))) => Err(format!("Error reading WebSocket message: {e}")),
+            Ok(None) => Err("WebSocket stream ended".to_owned()),
+            Err(_) if read_deadline < idle_deadline => Ok(None),
+            Err(_) => Err(format!(
+                "Timed out after {CHART_SESSION_IDLE_TIMEOUT:?} waiting for {what}"
+            )),
+        }
     }
 
     /// Close the socket once a batch is done. A failure only means the
@@ -849,6 +920,31 @@ mod tests {
         };
         assert_eq!(first_packet, &expected_packet);
         Ok(())
+    }
+
+    #[test]
+    fn test_expired_sessions_only_returns_sessions_past_their_deadline() {
+        let symbol = TickerSymbol::builder()
+            .symbol("NASDAQ:AAPL".to_string())
+            .currency(Currency::Usd)
+            .build();
+        let now = Instant::now();
+        let in_flight = HashMap::from([
+            (
+                "cs_overdue".to_string(),
+                (symbol.clone(), now - Duration::from_secs(1), ()),
+            ),
+            ("cs_due_now".to_string(), (symbol.clone(), now, ())),
+            (
+                "cs_pending".to_string(),
+                (symbol, now + Duration::from_secs(1), ()),
+            ),
+        ]);
+
+        let mut expired = expired_sessions(&in_flight, now);
+        expired.sort();
+
+        assert_eq!(expired, vec!["cs_due_now", "cs_overdue"]);
     }
 
     #[test]

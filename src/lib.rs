@@ -1056,8 +1056,6 @@ impl TradingView {
                             ..Default::default()
                         };
 
-                        self.user.lock().await.replace(user.clone());
-
                         let code = match two_factor
                             .ok_or_else(|| anyhow::anyhow!("Two factor code required"))?
                         {
@@ -2109,6 +2107,76 @@ mod tests {
 
         let err = result.err().context("login should fail")?;
         assert_eq!(format!("{err}"), "Invalid username or password.");
+        Ok(())
+    }
+
+    /// Mock a sign-in that asks for a two factor code.
+    fn mock_two_factor_required(server: &MockServer) {
+        server.mock(|when, then| {
+            when.method(POST).path("/accounts/signin/");
+            then.status(200)
+                .header("Set-Cookie", "sessionid=abcd")
+                .header("Set-Cookie", "sessionid_sign=efgh")
+                .json_body(json!({ "error": "2FA_required" }));
+        });
+    }
+
+    #[tokio::test]
+    async fn test_login_without_two_factor_code_stores_no_user() -> anyhow::Result<()> {
+        let server = MockServer::start();
+        mock_two_factor_required(&server);
+
+        let tv = TradingView::new(
+            ClientOptions::builder()
+                .server(Some(server.url("")))
+                .build(),
+        );
+        let result = tv.login("username", "password", true, None).await;
+
+        let err = result.err().context("login should fail without a code")?;
+        assert_eq!(format!("{err}"), "Two factor code required");
+        // A stored half-logged-in user would make later calls send an empty
+        // auth token instead of falling back to the visitor token.
+        assert!(tv.user_handle().lock().await.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_login_with_rejected_two_factor_code_stores_no_user() -> anyhow::Result<()> {
+        fn wrong_code() -> String {
+            "000000".to_string()
+        }
+
+        let server = MockServer::start();
+        mock_two_factor_required(&server);
+        server.mock(|when, then| {
+            when.method(POST).path("/accounts/two-factor/signin/totp/");
+            then.status(400)
+                .json_body(json!({ "code": "2FA_invalid_credential" }));
+        });
+
+        let tv = TradingView::new(
+            ClientOptions::builder()
+                .server(Some(server.url("")))
+                .build(),
+        );
+        let result = tv
+            .login(
+                "username",
+                "password",
+                true,
+                Some(Either::Right(wrong_code)),
+            )
+            .await;
+
+        let err = result
+            .err()
+            .context("login should fail with a wrong code")?;
+        assert!(matches!(
+            err.downcast_ref::<TradingViewError>(),
+            Some(TradingViewError::InvalidTwoFactorCode)
+        ));
+        assert!(tv.user_handle().lock().await.is_none());
         Ok(())
     }
 

@@ -120,6 +120,16 @@ fn expired_sessions<S>(
         .collect()
 }
 
+/// `msg` as it may be logged: a `set_auth_token` frame carries the user's
+/// auth token, so only its type is shown.
+fn loggable(msg: &str) -> &str {
+    if msg.contains(r#""m":"set_auth_token""#) {
+        r#"{"m":"set_auth_token","p":["<hidden>"]}"#
+    } else {
+        msg
+    }
+}
+
 fn parse_ws_packet(data: &str) -> anyhow::Result<Vec<Either<TradingViewPacket, i32>>> {
     log::debug!("Raw packet from websocket: {data}");
 
@@ -810,9 +820,9 @@ impl WebSocketClient {
     }
 
     async fn send(&mut self, msg: &str) -> anyhow::Result<()> {
-        let msg = Message::Text(msg.into());
+        log::debug!("Sending message to websocket: {}", loggable(msg));
 
-        log::debug!("Sending message to websocket: {msg}");
+        let msg = Message::Text(msg.into());
 
         self.write_stream
             .send(msg)
@@ -920,6 +930,19 @@ mod tests {
         };
         assert_eq!(first_packet, &expected_packet);
         Ok(())
+    }
+
+    #[test]
+    fn test_loggable_hides_auth_token() {
+        let auth = format_ws_packet(&Either::Left(TradingViewPacket {
+            packet_type: "set_auth_token".to_owned(),
+            data: Some(vec![Value::String("secret-token".to_owned())]),
+        }));
+        assert!(!loggable(&auth).contains("secret-token"));
+        assert!(loggable(&auth).contains("set_auth_token"));
+
+        let other = r#"~m~37~m~{"m":"chart_create_session","p":["cs_1"]}"#;
+        assert_eq!(loggable(other), other);
     }
 
     #[test]

@@ -645,7 +645,11 @@ pub struct Following {
 /// they are required. The other fields are profile information, which
 /// TradingView has dropped from the sign-in response before (`reputation`),
 /// so they default when missing instead of failing the login.
-#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+///
+/// Its `Debug` output hides the auth token, session cookie and signature,
+/// and the session hash and private channel, so a logged user can't be
+/// used to take over the account.
+#[derive(Clone, Deserialize, Serialize, Default)]
 pub struct User {
     #[serde(default)]
     id: u32,
@@ -668,6 +672,36 @@ pub struct User {
 
     session: Option<String>,
     signature: Option<String>,
+}
+
+/// Stands in for a secret in `Debug` output. An empty value stays empty, so
+/// the output still shows whether it is set.
+fn hidden(secret: &str) -> &'static str {
+    if secret.is_empty() {
+        ""
+    } else {
+        "<hidden>"
+    }
+}
+
+impl fmt::Debug for User {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("User")
+            .field("id", &self.id)
+            .field("username", &self.username)
+            .field("reputation", &self.reputation)
+            .field("following", &self.following)
+            .field("followers", &self.followers)
+            .field("is_pro", &self.is_pro)
+            .field("session_hash", &hidden(&self.session_hash))
+            .field("private_channel", &hidden(&self.private_channel))
+            .field("auth_token", &hidden(&self.auth_token))
+            .field("date_joined", &self.date_joined)
+            .field("active_broker", &self.active_broker)
+            .field("session", &self.session.as_deref().map(hidden))
+            .field("signature", &self.signature.as_deref().map(hidden))
+            .finish()
+    }
 }
 
 impl User {
@@ -943,10 +977,26 @@ impl UpdateMode {
     }
 }
 
-#[derive(Debug)]
+/// The base32 seed of an authenticator app's two factor codes. Its `Debug`
+/// output hides the seed.
 pub struct TotpSecret(pub String);
-#[derive(Debug)]
+
+impl fmt::Debug for TotpSecret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("TotpSecret").field(&hidden(&self.0)).finish()
+    }
+}
+
+/// A two factor code. Its `Debug` output hides the code.
 pub struct TwoFactorCode(String);
+
+impl fmt::Debug for TwoFactorCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("TwoFactorCode")
+            .field(&hidden(&self.0))
+            .finish()
+    }
+}
 
 pub struct TradingView {
     client_options: ClientOptions,
@@ -1807,6 +1857,37 @@ mod tests {
             Some(Duration::from_secs(600))
         );
         assert_eq!(UpdateMode::Other("endofday".to_string()).get_delay(), None);
+    }
+
+    #[test]
+    fn test_debug_output_hides_secrets() {
+        let user = User {
+            username: "someone".to_string(),
+            session_hash: "hash-secret".to_string(),
+            private_channel: "channel-secret".to_string(),
+            auth_token: "token-secret".to_string(),
+            session: Some("session-secret".to_string()),
+            signature: Some("signature-secret".to_string()),
+            ..Default::default()
+        };
+        let debug = format!(
+            "{user:?} {:?} {:?}",
+            TotpSecret("seed-secret".to_string()),
+            TwoFactorCode("123456".to_string())
+        );
+
+        assert!(debug.contains("someone"), "{debug}");
+        for secret in [
+            "hash-secret",
+            "channel-secret",
+            "token-secret",
+            "session-secret",
+            "signature-secret",
+            "seed-secret",
+            "123456",
+        ] {
+            assert!(!debug.contains(secret), "{secret} leaked: {debug}");
+        }
     }
 
     #[test]

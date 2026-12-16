@@ -175,6 +175,46 @@ fn parse_timescale_update(packet: &TradingViewPacket) -> Vec<Ohlc> {
         .collect()
 }
 
+/// Extract the earnings reports for the study `study_id` from a
+/// `timescale_update` or `du` packet.
+///
+/// The payload is `[chart_session, {study_id: {"st": [{"i": index, "v":
+/// [bar_time, eps_gaap, eps_estimate, fiscal_period_end, release_date_ms,
+/// eps, revenue_estimate, revenue, flags]}, ...]}}]`. `1e100` marks a
+/// missing value. Rows without a release date are skipped.
+fn parse_earnings(packet: &TradingViewPacket, study_id: &str) -> Vec<Earnings> {
+    let rows = packet
+        .data
+        .as_ref()
+        .and_then(|data| data.get(1))
+        .and_then(|studies| studies.get(study_id))
+        .and_then(|study| study.get("st"))
+        .and_then(|st| st.as_array());
+
+    // TradingView sends 1e100 for "no value".
+    let value = |row: &[Value], index: usize| {
+        row.get(index)
+            .and_then(|value| value.as_f64())
+            .filter(|value| value.is_finite() && value.abs() < 1e99)
+    };
+
+    rows.into_iter()
+        .flatten()
+        .filter_map(|item| item.get("v").and_then(|v| v.as_array()))
+        .filter_map(|row| {
+            Some(Earnings {
+                release_date: (value(row, 4)? / 1000.0) as u64,
+                fiscal_period_end: value(row, 3).unwrap_or_default() as u64,
+                eps: value(row, 5),
+                eps_estimate: value(row, 2),
+                eps_gaap: value(row, 1),
+                revenue: value(row, 7),
+                revenue_estimate: value(row, 6),
+            })
+        })
+        .collect()
+}
+
 /// Resolve the quote subject of a `qsd`/`qdm` entry to `EXCH:SYM` and the
 /// currency it was subscribed in.
 ///
@@ -406,6 +446,69 @@ impl Ohlc {
 
     pub fn get_timestamp(&self) -> u64 {
         self.timestamp
+    }
+}
+
+/// One earnings report, from the study behind the earnings markers on
+/// TradingView's charts.
+///
+/// A report that hasn't been released yet has estimates but no reported
+/// values, so the last entry of a symbol's history is usually its next
+/// report.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Earnings {
+    release_date: u64,
+    fiscal_period_end: u64,
+    eps: Option<f64>,
+    eps_estimate: Option<f64>,
+    eps_gaap: Option<f64>,
+    revenue: Option<f64>,
+    revenue_estimate: Option<f64>,
+}
+
+impl Earnings {
+    /// Day of the release, as epoch seconds at midnight UTC. It doesn't say
+    /// whether the report came before, during or after trading hours.
+    pub fn get_release_date(&self) -> u64 {
+        self.release_date
+    }
+
+    /// End of the fiscal period the report covers, in epoch seconds.
+    pub fn get_fiscal_period_end(&self) -> u64 {
+        self.fiscal_period_end
+    }
+
+    /// Earnings per share as reported, on the same basis as the estimate
+    /// (usually adjusted for one-off items). `None` until released.
+    pub fn get_eps(&self) -> Option<f64> {
+        self.eps
+    }
+
+    pub fn get_eps_estimate(&self) -> Option<f64> {
+        self.eps_estimate
+    }
+
+    /// Earnings per share from net income (GAAP), which includes one-off
+    /// items. It can differ a lot from [`Self::get_eps`], e.g. 0.97 against
+    /// 1.64 for AAPL's report of 2024-10-31.
+    pub fn get_eps_gaap(&self) -> Option<f64> {
+        self.eps_gaap
+    }
+
+    /// Revenue for the period, in millions of the reporting currency.
+    pub fn get_revenue(&self) -> Option<f64> {
+        self.revenue
+    }
+
+    /// Revenue estimate, in millions of the reporting currency.
+    pub fn get_revenue_estimate(&self) -> Option<f64> {
+        self.revenue_estimate
+    }
+
+    /// Whether the report has been released, i.e. has a reported EPS or
+    /// revenue.
+    pub fn is_released(&self) -> bool {
+        self.eps.is_some() || self.eps_gaap.is_some() || self.revenue.is_some()
     }
 }
 
@@ -1208,6 +1311,33 @@ impl TradingView {
             .await
     }
 
+    /// Fetch the earnings history of each symbol, oldest report first.
+    ///
+    /// Comes from the study behind the earnings markers on TradingView's
+    /// charts. History goes back decades for large US stocks (to 1994 for
+    /// AAPL), and the last entry is usually the next, unreleased report.
+    ///
+    /// Like [`Self::historical_data`], all symbols share one WebSocket
+    /// connection, the outer error covers connecting and authenticating, and
+    /// each symbol gets its own result. An empty `ticker_symbols` returns an
+    /// empty map without connecting.
+    ///
+    /// Works without logging in: TradingView shows visitors the same
+    /// earnings history.
+    pub async fn earnings(
+        &self,
+        ticker_symbols: &[TickerSymbol],
+    ) -> anyhow::Result<HashMap<TickerSymbol, anyhow::Result<Vec<Earnings>>>> {
+        if ticker_symbols.is_empty() {
+            return Ok(HashMap::new());
+        }
+
+        WebSocketClient::new_or_anonymous(self.user.clone())
+            .await?
+            .earnings(ticker_symbols)
+            .await
+    }
+
     pub async fn fetch_instruments(
         &self,
         ticker_symbols: &[TickerSymbol],
@@ -1373,6 +1503,64 @@ mod tests {
         };
 
         assert!(parse_timescale_update(&packet).is_empty());
+    }
+
+    #[test]
+    fn test_parse_earnings() {
+        // Rows as TradingView sent them for AAPL: a released report and the
+        // upcoming one, where 1e100 marks the values not known yet.
+        let packet = TradingViewPacket {
+            packet_type: "timescale_update".to_string(),
+            data: Some(vec![
+                json!("cs_session"),
+                json!({"st1": {"st": [
+                    {"i": 1472, "v": [1793629800.0, 2.0991, 1.989362, 1790726400.0,
+                                      1793577600000.0, 2.1, 113404.175215, 114477.0, 22.0]},
+                    {"i": 1536, "v": [1801751400.0, 1e100, 2.899135, 1798675200.0,
+                                      1801699200000.0, 1e100, 156172.60167, 1e100, 10.0]},
+                ]}}),
+            ]),
+        };
+
+        let reports = parse_earnings(&packet, "st1");
+        assert_eq!(reports.len(), 2);
+
+        let released = &reports[0];
+        assert_eq!(released.get_release_date(), 1793577600);
+        assert_eq!(released.get_fiscal_period_end(), 1790726400);
+        assert_eq!(released.get_eps(), Some(2.1));
+        assert_eq!(released.get_eps_estimate(), Some(1.989362));
+        assert_eq!(released.get_eps_gaap(), Some(2.0991));
+        assert_eq!(released.get_revenue(), Some(114477.0));
+        assert_eq!(released.get_revenue_estimate(), Some(113404.175215));
+        assert!(released.is_released());
+
+        let upcoming = &reports[1];
+        assert_eq!(upcoming.get_release_date(), 1801699200);
+        assert_eq!(upcoming.get_eps(), None);
+        assert_eq!(upcoming.get_eps_gaap(), None);
+        assert_eq!(upcoming.get_revenue(), None);
+        assert_eq!(upcoming.get_eps_estimate(), Some(2.899135));
+        assert!(!upcoming.is_released());
+    }
+
+    #[test]
+    fn test_parse_earnings_ignores_other_studies_and_rows_without_a_date() {
+        let packet = TradingViewPacket {
+            packet_type: "du".to_string(),
+            data: Some(vec![
+                json!("cs_session"),
+                json!({
+                    "st2": {"st": [{"i": 1, "v": [1.0, 2.0, 3.0, 4.0, 5000.0]}]},
+                    "st1": {"st": [{"i": 2, "v": [1.0, 2.0, 3.0, 4.0, 1e100]}]},
+                    "$prices": {"s": [{"i": 3, "v": [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]}]},
+                }),
+            ]),
+        };
+
+        assert!(parse_earnings(&packet, "st1").is_empty());
+        assert_eq!(parse_earnings(&packet, "st2").len(), 1);
+        assert!(parse_earnings(&packet, "st3").is_empty());
     }
 
     #[test]

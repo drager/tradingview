@@ -33,6 +33,7 @@ Run the examples with the following commands:
 ```bash
 cargo run --features native-tls --example fetch_historical_data 300 USD NASDAQ:AAPL NASDAQ:MSFT
 cargo run --features native-tls --example fetch_instruments
+cargo run --features native-tls --example fetch_earnings USD NASDAQ:AAPL NASDAQ:MSFT
 cargo run --features native-tls --example realtime
 
 # Or use rustls instead of OpenSSL (no native-tls dependency, the right choice

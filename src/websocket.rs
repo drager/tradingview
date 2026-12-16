@@ -27,7 +27,7 @@ use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
 
 use crate::TickerSymbol;
 use crate::Timeframe;
-use crate::{parse_timescale_update, Ohlc, TradingViewError, User};
+use crate::{parse_earnings, parse_timescale_update, Earnings, Ohlc, TradingViewError, User};
 
 /// Handshake attempts (including the first) before giving up on HTTP 429.
 const CONNECT_MAX_ATTEMPTS: u32 = 5;
@@ -35,10 +35,21 @@ const CONNECT_MAX_ATTEMPTS: u32 = 5;
 const CONNECT_INITIAL_BACKOFF: Duration = Duration::from_secs(1);
 /// Upper bound for a server-provided `Retry-After`.
 const CONNECT_MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
-/// Chart sessions kept open at once on one socket by `historical_data`.
+/// Chart sessions kept open at once on one socket by `historical_data` and
+/// `earnings`.
 const MAX_CONCURRENT_CHART_SESSIONS: usize = 10;
 /// Fail outstanding chart sessions if the socket stays silent this long.
 const CHART_SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+/// TradingView's built-in study behind the earnings markers on its charts.
+/// A wrong version fails each symbol with a `study_error`.
+const EARNINGS_STUDY: &str = "Earnings@tv-basicstudies-148";
+/// Id of the earnings study within its chart session. Its rows arrive keyed
+/// by this id.
+const EARNINGS_STUDY_ID: &str = "st1";
+/// Daily bars requested under the earnings study. The study returns less
+/// history when the series is very short (from 2002 instead of 1994 for
+/// AAPL with 1 bar), and a few hundred bars returned all of it.
+const EARNINGS_SERIES_RANGE: u32 = 300;
 /// The token TradingView's own charts send for a visitor who isn't logged in.
 const ANONYMOUS_AUTH_TOKEN: &str = "unauthorized_user_token";
 
@@ -375,6 +386,60 @@ impl WebSocketClient {
                     bars.sort_by_key(|bar| bar.get_timestamp());
                     bars.dedup_by_key(|bar| bar.get_timestamp());
                     bars
+                },
+            )
+            .await;
+
+        let _ = self.write_stream.close().await;
+
+        Ok(results)
+    }
+
+    /// Fetch every symbol's earnings reports over this one socket, then close
+    /// the socket.
+    ///
+    /// Each symbol gets a chart session with TradingView's built-in earnings
+    /// study on a daily series. Errors are reported per symbol, as in
+    /// [`Self::historical_data`].
+    pub async fn earnings(
+        mut self,
+        ticker_symbols: &[TickerSymbol],
+    ) -> anyhow::Result<HashMap<TickerSymbol, anyhow::Result<Vec<Earnings>>>> {
+        self.send_auth_message().await?;
+
+        let timeframe = Timeframe::OneDay.to_string();
+        let results = self
+            .run_chart_sessions(
+                "earnings",
+                ticker_symbols,
+                |chart_session, symbol| {
+                    let mut packets =
+                        series_packets(chart_session, symbol, &timeframe, EARNINGS_SERIES_RANGE);
+                    packets.push(TradingViewPacket {
+                        packet_type: "create_study".to_owned(),
+                        data: Some(vec![
+                            Value::String(chart_session.to_owned()),
+                            Value::String(EARNINGS_STUDY_ID.to_owned()),
+                            Value::String(EARNINGS_STUDY_ID.to_owned()),
+                            Value::String("$prices".to_owned()),
+                            Value::String(EARNINGS_STUDY.to_owned()),
+                            serde_json::json!({}),
+                        ]),
+                    });
+                    packets
+                },
+                |packet, reports: &mut Vec<Earnings>| {
+                    // Study rows arrive in `timescale_update` and later `du`
+                    // packets, keyed by the study id.
+                    if packet.packet_type == "timescale_update" || packet.packet_type == "du" {
+                        reports.extend(parse_earnings(packet, EARNINGS_STUDY_ID));
+                    }
+                },
+                "study_completed",
+                |mut reports| {
+                    reports.sort_by_key(|report| report.get_release_date());
+                    reports.dedup_by_key(|report| report.get_release_date());
+                    reports
                 },
             )
             .await;

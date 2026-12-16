@@ -51,7 +51,7 @@ const EARNINGS_STUDY_ID: &str = "st1";
 /// AAPL with 1 bar), and a few hundred bars returned all of it.
 const EARNINGS_SERIES_RANGE: u32 = 300;
 /// The token TradingView's own charts send for a visitor who isn't logged in.
-const ANONYMOUS_AUTH_TOKEN: &str = "unauthorized_user_token";
+pub(crate) const ANONYMOUS_AUTH_TOKEN: &str = "unauthorized_user_token";
 
 type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
 

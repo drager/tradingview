@@ -25,6 +25,15 @@ HTTPS and the WebSocket need a TLS backend, selected by feature:
 No TLS backend is enabled by default. Without one, the crate still builds, but
 connecting to `wss://` and `https://` fails at runtime.
 
+## Without logging in
+
+`trading_view.provide_user(User::anonymous()).await` connects as a visitor,
+the way TradingView's charts work without an account. Visitors get delayed
+quotes on many exchanges (10 minutes for CME futures, 15 for most stock
+exchanges outside the US) and shorter intraday history. Check
+`TradingViewLastPrice::is_real_time` before acting on a quote. Earnings work
+without logging in or providing a user.
+
 ## Getting Started
 Check out the [examples](./examples) folder for a quick start on how to use the library.
 

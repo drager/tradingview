@@ -76,6 +76,7 @@ struct QuoteState {
     change_percent: Option<f64>,
     timestamp: Option<u64>,
     volume: Option<f64>,
+    update_mode: Option<UpdateMode>,
 }
 
 /// Merge a `qsd`/`qdm` packet into `quotes` and return the symbol's last
@@ -120,6 +121,9 @@ fn parse_last_price(
     if let Some(volume) = field("volume") {
         quote.volume = Some(volume);
     }
+    if let Some(update_mode) = v.get("update_mode").and_then(|mode| mode.as_str()) {
+        quote.update_mode = Some(UpdateMode::parse(update_mode));
+    }
 
     if !["lp", "lp_time", "volume"]
         .iter()
@@ -137,6 +141,7 @@ fn parse_last_price(
         change_percent: quote.change_percent,
         timestamp: quote.timestamp,
         volume: quote.volume.unwrap_or_default(),
+        update_mode: quote.update_mode.clone(),
     })
 }
 
@@ -636,6 +641,19 @@ impl User {
         }
     }
 
+    /// A visitor who isn't logged in, the way TradingView's own charts
+    /// connect without an account. Give it to [`TradingView::provide_user`]
+    /// to use the data calls without logging in.
+    ///
+    /// A visitor's quotes are delayed on many exchanges, such as 10 minutes
+    /// for CME futures and 15 for most stock exchanges outside the US, which
+    /// [`TradingViewLastPrice::is_real_time`] tells you. Intraday history is
+    /// also shorter, about 6,000 to 7,500 one-minute bars. Daily history is
+    /// complete.
+    pub fn anonymous() -> Self {
+        Self::from_auth_token(websocket::ANONYMOUS_AUTH_TOKEN)
+    }
+
     pub fn get_id(&self) -> u32 {
         self.id
     }
@@ -768,6 +786,11 @@ pub struct TradingViewLastPrice {
     /// The session's running volume, carried over from earlier updates
     /// that included it. 0 until one has.
     pub volume: f64,
+    /// Whether the quotes are real-time or delayed (TradingView's
+    /// `update_mode`). `None` until TradingView has sent it, which in
+    /// practice is no later than the first price.
+    #[serde(default)]
+    pub update_mode: Option<UpdateMode>,
 }
 
 impl TradingViewLastPrice {
@@ -797,6 +820,56 @@ impl TradingViewLastPrice {
 
     pub fn get_volume(&self) -> f64 {
         self.volume
+    }
+
+    pub fn get_update_mode(&self) -> Option<&UpdateMode> {
+        self.update_mode.as_ref()
+    }
+
+    /// Whether TradingView says these quotes are real-time. False for
+    /// delayed quotes and while the update mode is unknown, so a strategy
+    /// can refuse to trade on anything else.
+    pub fn is_real_time(&self) -> bool {
+        self.update_mode == Some(UpdateMode::RealTime)
+    }
+}
+
+/// How TradingView delivers a symbol's quotes, from its `update_mode`.
+///
+/// Quotes are delayed when the account lacks the exchange's real-time data,
+/// such as a visitor (see [`User::anonymous`]) or an account without the
+/// CME add-on for CME futures.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UpdateMode {
+    /// Real-time quotes (`streaming`).
+    RealTime,
+    /// Quotes delayed by this many seconds (`delayed_streaming_<seconds>`),
+    /// such as 600 for CME futures and 900 for most stock exchanges outside
+    /// the US.
+    Delayed(u64),
+    /// Any other mode, as TradingView sent it.
+    Other(String),
+}
+
+impl UpdateMode {
+    fn parse(update_mode: &str) -> Self {
+        if update_mode == "streaming" {
+            return Self::RealTime;
+        }
+        update_mode
+            .strip_prefix("delayed_streaming_")
+            .and_then(|seconds| seconds.parse().ok())
+            .map_or_else(|| Self::Other(update_mode.to_string()), Self::Delayed)
+    }
+
+    /// How far behind the quotes are: zero when real-time, `None` for a
+    /// mode this crate doesn't know.
+    pub fn get_delay(&self) -> Option<Duration> {
+        match self {
+            Self::RealTime => Some(Duration::ZERO),
+            Self::Delayed(seconds) => Some(Duration::from_secs(*seconds)),
+            Self::Other(_) => None,
+        }
     }
 }
 
@@ -1582,6 +1655,74 @@ mod tests {
         assert_eq!(price.change_percent, Some(0.03));
         assert_eq!(price.timestamp, Some(1782981440));
         assert_eq!(price.volume, 123.0);
+    }
+
+    #[test]
+    fn test_parse_last_price_update_mode() {
+        // As seen live for a visitor: the mode can arrive before the first
+        // price and is carried over to later updates.
+        let key = "={\"currency-id\":\"USD\",\"symbol\":\"CME_MINI:NQ1!\"}";
+        let mut quotes = HashMap::new();
+
+        let mode_only = quote_packet(key, json!({"update_mode": "delayed_streaming_600"}));
+        assert!(parse_last_price(mode_only, &mut quotes).is_none());
+
+        let price = parse_last_price(
+            quote_packet(key, json!({"lp": 25126.5, "ch": 1.0})),
+            &mut quotes,
+        )
+        .expect("should parse");
+        assert_eq!(price.get_update_mode(), Some(&UpdateMode::Delayed(600)));
+        assert!(!price.is_real_time());
+
+        let price = parse_last_price(
+            quote_packet(key, json!({"lp": 25127.0, "update_mode": "streaming"})),
+            &mut quotes,
+        )
+        .expect("should parse");
+        assert!(price.is_real_time());
+    }
+
+    #[test]
+    fn test_parse_last_price_without_update_mode_is_not_real_time() {
+        let price = parse_last_price(
+            quote_packet("NASDAQ:AAPL", json!({"lp": 200.0, "ch": 1.0})),
+            &mut HashMap::new(),
+        )
+        .expect("should parse");
+        assert_eq!(price.get_update_mode(), None);
+        assert!(!price.is_real_time());
+    }
+
+    #[test]
+    fn test_update_mode_parse() {
+        assert_eq!(UpdateMode::parse("streaming"), UpdateMode::RealTime);
+        assert_eq!(
+            UpdateMode::parse("delayed_streaming_900"),
+            UpdateMode::Delayed(900)
+        );
+        assert_eq!(
+            UpdateMode::parse("endofday"),
+            UpdateMode::Other("endofday".to_string())
+        );
+        assert_eq!(
+            UpdateMode::parse("delayed_streaming_x"),
+            UpdateMode::Other("delayed_streaming_x".to_string())
+        );
+
+        assert_eq!(UpdateMode::RealTime.get_delay(), Some(Duration::ZERO));
+        assert_eq!(
+            UpdateMode::Delayed(600).get_delay(),
+            Some(Duration::from_secs(600))
+        );
+        assert_eq!(UpdateMode::Other("endofday".to_string()).get_delay(), None);
+    }
+
+    #[test]
+    fn test_user_anonymous() {
+        let user = User::anonymous();
+        assert_eq!(user.get_auth_token(), "unauthorized_user_token");
+        assert!(!user.is_pro());
     }
 
     fn quote_packet(key: &str, values: Value) -> TradingViewPacket {

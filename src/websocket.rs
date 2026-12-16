@@ -37,8 +37,8 @@ const CONNECT_INITIAL_BACKOFF: Duration = Duration::from_secs(1);
 const CONNECT_MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
 /// Chart sessions kept open at once on one socket by `historical_data`.
 const MAX_CONCURRENT_CHART_SESSIONS: usize = 10;
-/// Fail outstanding series if the socket stays silent this long.
-const HISTORICAL_DATA_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Fail outstanding chart sessions if the socket stays silent this long.
+const CHART_SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
@@ -145,6 +145,46 @@ fn parse_ws_packet(data: &str) -> anyhow::Result<Vec<Either<TradingViewPacket, i
         .collect();
 
     Ok(data)
+}
+
+/// The packets that open a chart session with a `$prices` series of the last
+/// `range` bars at `timeframe` for `symbol`.
+fn series_packets(
+    chart_session: &str,
+    symbol: &TickerSymbol,
+    timeframe: &str,
+    range: u32,
+) -> Vec<TradingViewPacket> {
+    let symbol_key = format!(
+        "={}",
+        serde_json::json!({ "symbol": symbol.symbol, "adjustment": "splits", "currency-id": symbol.currency, "session": "extended" })
+    );
+
+    vec![
+        TradingViewPacket {
+            packet_type: "chart_create_session".to_owned(),
+            data: Some(vec![Value::String(chart_session.to_owned())]),
+        },
+        TradingViewPacket {
+            packet_type: "resolve_symbol".to_owned(),
+            data: Some(vec![
+                Value::String(chart_session.to_owned()),
+                Value::String("sds_sym_1".to_owned()),
+                Value::String(symbol_key),
+            ]),
+        },
+        TradingViewPacket {
+            packet_type: "create_series".to_owned(),
+            data: Some(vec![
+                Value::String(chart_session.to_owned()),
+                Value::String("$prices".to_owned()),
+                Value::String("s1".to_owned()),
+                Value::String("sds_sym_1".to_owned()),
+                Value::String(timeframe.to_owned()),
+                Value::Number(range.into()),
+            ]),
+        },
+    ]
 }
 
 pub fn format_ws_packet(packet: &Either<TradingViewPacket, &str>) -> String {
@@ -308,37 +348,74 @@ impl WebSocketClient {
         self.send_auth_message().await?;
 
         let timeframe = timeframe.to_string();
+        let results = self
+            .run_chart_sessions(
+                "historical data",
+                ticker_symbols,
+                |chart_session, symbol| series_packets(chart_session, symbol, &timeframe, range),
+                |packet, bars: &mut Vec<Ohlc>| {
+                    if packet.packet_type == "timescale_update" {
+                        bars.extend(parse_timescale_update(packet));
+                    }
+                },
+                "series_completed",
+                |mut bars| {
+                    bars.sort_by_key(|bar| bar.get_timestamp());
+                    bars.dedup_by_key(|bar| bar.get_timestamp());
+                    bars
+                },
+            )
+            .await;
+
+        let _ = self.write_stream.close().await;
+
+        Ok(results)
+    }
+
+    /// Run one chart session per symbol on this socket, at most
+    /// `MAX_CONCURRENT_CHART_SESSIONS` at a time, and collect a result for
+    /// each symbol.
+    ///
+    /// `start` gives the packets that open a symbol's session. `collect`
+    /// folds each packet of that session into its state, and the session is
+    /// done when a `completed` packet arrives, at which point `finish` turns
+    /// the state into the result. A `symbol_error`, `series_error` or
+    /// `study_error` fails only that symbol. A dropped or silent socket fails
+    /// every symbol that hasn't finished.
+    async fn run_chart_sessions<S: Default, R>(
+        &mut self,
+        what: &str,
+        ticker_symbols: &[TickerSymbol],
+        start: impl Fn(&str, &TickerSymbol) -> Vec<TradingViewPacket>,
+        collect: impl Fn(&TradingViewPacket, &mut S),
+        completed: &str,
+        finish: impl Fn(S) -> R,
+    ) -> HashMap<TickerSymbol, anyhow::Result<R>> {
         let mut queue: VecDeque<TickerSymbol> =
             dedupe_symbols(ticker_symbols, TickerSymbol::clone).into();
-        // Chart session id -> symbol and the bars received so far.
-        let mut in_flight: HashMap<String, (TickerSymbol, Vec<Ohlc>)> = HashMap::new();
+        // Chart session id -> symbol and its state so far.
+        let mut in_flight: HashMap<String, (TickerSymbol, S)> = HashMap::new();
         let mut results = HashMap::new();
 
-        let failure = loop {
-            let mut send_failure = None;
+        let failure = 'sessions: loop {
             while in_flight.len() < MAX_CONCURRENT_CHART_SESSIONS {
                 let Some(symbol) = queue.pop_front() else {
                     break;
                 };
                 let chart_session = generate_session_id("cs");
-                if let Err(e) = self
-                    .start_series(&chart_session, &symbol, &timeframe, range)
-                    .await
-                {
-                    queue.push_front(symbol);
-                    send_failure = Some(format!("Failed to request series: {e}"));
-                    break;
+                for packet in start(&chart_session, &symbol) {
+                    if let Err(e) = self.send(&format_ws_packet(&Either::Left(packet))).await {
+                        queue.push_front(symbol);
+                        break 'sessions Some(format!("Failed to request {what}: {e}"));
+                    }
                 }
-                in_flight.insert(chart_session, (symbol, Vec::new()));
-            }
-            if send_failure.is_some() {
-                break send_failure;
+                in_flight.insert(chart_session, (symbol, S::default()));
             }
             if in_flight.is_empty() {
                 break None;
             }
 
-            let text = match timeout(HISTORICAL_DATA_IDLE_TIMEOUT, self.read_stream.next()).await {
+            let text = match timeout(CHART_SESSION_IDLE_TIMEOUT, self.read_stream.next()).await {
                 Ok(Some(Ok(Message::Text(text)))) => text,
                 Ok(Some(Ok(Message::Close(reason)))) => {
                     break Some(format!("WebSocket closed by server: {reason:?}"));
@@ -348,7 +425,7 @@ impl WebSocketClient {
                 Ok(None) => break Some("WebSocket stream ended".to_owned()),
                 Err(_) => {
                     break Some(format!(
-                        "Timed out after {HISTORICAL_DATA_IDLE_TIMEOUT:?} waiting for historical data"
+                        "Timed out after {CHART_SESSION_IDLE_TIMEOUT:?} waiting for {what}"
                     ));
                 }
             };
@@ -358,14 +435,12 @@ impl WebSocketClient {
                 Err(e) => break Some(format!("Failed to parse WebSocket message: {e}")),
             };
 
-            let mut fatal = None;
             for packet in packets {
                 let packet = match packet {
                     Either::Left(packet) => packet,
                     Either::Right(ping_number) => {
                         if let Err(e) = Self::ping(ping_number, &mut self.write_stream).await {
-                            fatal = Some(format!("Failed to answer ping: {e}"));
-                            break;
+                            break 'sessions Some(format!("Failed to answer ping: {e}"));
                         }
                         continue;
                     }
@@ -373,8 +448,7 @@ impl WebSocketClient {
 
                 if packet.packet_type == "protocol_error" || packet.packet_type == "critical_error"
                 {
-                    fatal = Some(format!("Critical error: {:?}", packet.data));
-                    break;
+                    break 'sessions Some(format!("Critical error: {:?}", packet.data));
                 }
 
                 let Some(chart_session) = packet
@@ -388,22 +462,9 @@ impl WebSocketClient {
                 };
 
                 match packet.packet_type.as_str() {
-                    "timescale_update" => {
-                        if let Some((_, bars)) = in_flight.get_mut(&chart_session) {
-                            bars.extend(parse_timescale_update(&packet));
-                        }
-                    }
-                    "series_completed" => {
-                        if let Some((symbol, mut bars)) = in_flight.remove(&chart_session) {
-                            bars.sort_by_key(|bar| bar.get_timestamp());
-                            bars.dedup_by_key(|bar| bar.get_timestamp());
-                            results.insert(symbol, Ok(bars));
-                            let _ = self.delete_chart_session(&chart_session).await;
-                        }
-                    }
-                    "symbol_error" | "series_error" => {
+                    "symbol_error" | "series_error" | "study_error" => {
                         if let Some((symbol, _)) = in_flight.remove(&chart_session) {
-                            log::warn!("Historical data for {symbol:?} failed: {packet:?}");
+                            log::warn!("Request for {what} for {symbol:?} failed: {packet:?}");
                             results.insert(
                                 symbol,
                                 Err(anyhow!("{}: {:?}", packet.packet_type, packet.data)),
@@ -411,69 +472,33 @@ impl WebSocketClient {
                             let _ = self.delete_chart_session(&chart_session).await;
                         }
                     }
-                    _ => {}
+                    packet_type if packet_type == completed => {
+                        if let Some((symbol, state)) = in_flight.remove(&chart_session) {
+                            results.insert(symbol, Ok(finish(state)));
+                            let _ = self.delete_chart_session(&chart_session).await;
+                        }
+                    }
+                    _ => {
+                        if let Some((_, state)) = in_flight.get_mut(&chart_session) {
+                            collect(&packet, state);
+                        }
+                    }
                 }
-            }
-            if fatal.is_some() {
-                break fatal;
             }
         };
 
         if let Some(reason) = failure {
-            log::error!("Historical data request aborted: {reason}");
-            for (symbol, _) in in_flight
+            log::error!("Request for {what} aborted: {reason}");
+            for symbol in in_flight
                 .into_values()
-                .chain(queue.into_iter().map(|s| (s, vec![])))
+                .map(|(symbol, _)| symbol)
+                .chain(queue)
             {
                 results.insert(symbol, Err(anyhow!("{reason}")));
             }
         }
 
-        let _ = self.write_stream.close().await;
-
-        Ok(results)
-    }
-
-    async fn start_series(
-        &mut self,
-        chart_session: &str,
-        symbol: &TickerSymbol,
-        timeframe: &str,
-        range: u32,
-    ) -> anyhow::Result<()> {
-        self.send(&format_ws_packet(&Either::Left(TradingViewPacket {
-            packet_type: "chart_create_session".to_owned(),
-            data: Some(vec![Value::String(chart_session.to_owned())]),
-        })))
-        .await?;
-
-        let symbol_key = format!(
-            "={}",
-            serde_json::json!({ "symbol": symbol.symbol, "adjustment": "splits", "currency-id": symbol.currency, "session": "extended" })
-        );
-
-        self.send(&format_ws_packet(&Either::Left(TradingViewPacket {
-            packet_type: "resolve_symbol".to_owned(),
-            data: Some(vec![
-                Value::String(chart_session.to_owned()),
-                Value::String("sds_sym_1".to_owned()),
-                Value::String(symbol_key),
-            ]),
-        })))
-        .await?;
-
-        self.send(&format_ws_packet(&Either::Left(TradingViewPacket {
-            packet_type: "create_series".to_owned(),
-            data: Some(vec![
-                Value::String(chart_session.to_owned()),
-                Value::String("$prices".to_owned()),
-                Value::String("s1".to_owned()),
-                Value::String("sds_sym_1".to_owned()),
-                Value::String(timeframe.to_owned()),
-                Value::Number(range.into()),
-            ]),
-        })))
-        .await
+        results
     }
 
     async fn delete_chart_session(&mut self, chart_session: &str) -> anyhow::Result<()> {

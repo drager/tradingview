@@ -23,7 +23,8 @@ tokio = { version = "1", features = [ "full" ] }
 tokio-tungstenite = { version = "0.30", features = ["url"] }
 chrono = { version = "0.4", features = ["serde"] }
 futures = "0.3"
-typed-builder = "0.24"
+# 0.24 generates code that needs Rust 1.100, above our rust-version.
+typed-builder = "0.23"
 thiserror = "2"
 regex = "1"
 either = { version = "1", features = ["serde"]}

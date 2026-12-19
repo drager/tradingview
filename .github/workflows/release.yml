@@ -1,0 +1,111 @@
+# Publishes a GitHub release of the crate. Trigger with either:
+#   git tag v1.2.3 && git push origin v1.2.3            (recommended)
+#   git push origin HEAD:release/v1.2.3                  (creates tag v1.2.3 on that commit)
+# The version must match `version` in Cargo.toml.
+# A version is released once; pushing the same version again fails instead of replacing it.
+# Release notes are generated from conventional commits since the previous v* tag (.github/cliff.toml).
+# Publishing to crates.io is not part of this workflow: run `cargo publish` yourself.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+    branches: ["release/v*"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  version:
+    name: Resolve version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - id: version
+        name: Version from tag or release branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="${GITHUB_REF_NAME#release/}"
+          if [[ ! "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::'$GITHUB_REF_NAME' is not a version: use tag v1.2.3 or branch release/v1.2.3"
+            exit 1
+          fi
+          crate_version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')
+          if [[ "v$crate_version" != "$version" ]]; then
+            echo "::error::Cargo.toml has version $crate_version, not ${version#v}: bump it or release v$crate_version"
+            exit 1
+          fi
+          if gh release view "$version" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::error::Release $version already exists: bump the version"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  verify:
+    name: Test and package
+    needs: version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test
+        run: cargo test --locked --all-features
+
+      # Builds the crate from the files `cargo publish` would upload.
+      - name: Package
+        run: cargo package --locked
+
+  release:
+    name: GitHub release
+    needs: [version, verify]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      # Full history and tags, so the changelog can find the previous release.
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      # A pinned crates.io version can't change under us, unlike an action's tag.
+      # Uses the runner's preinstalled Rust (git-cliff needs 1.88 or newer).
+      - name: Install git-cliff
+        run: cargo install git-cliff --locked --version 2.14.2
+
+      # Conventional commits since the previous v* tag, grouped by type (see .github/cliff.toml).
+      - name: Changelog
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          previous=$(git describe --tags --abbrev=0 --match 'v[0-9]*' --exclude "$VERSION" HEAD 2>/dev/null || true)
+          range=()
+          if [[ -n "$previous" ]]; then
+            range=("$previous..HEAD")
+          fi
+          git cliff --config .github/cliff.toml --tag "$VERSION" --strip all "${range[@]}" > "$RUNNER_TEMP/notes.md"
+          if [[ ! -s "$RUNNER_TEMP/notes.md" ]]; then
+            echo "No conventional commits since ${previous:-the first commit}." > "$RUNNER_TEMP/notes.md"
+          fi
+          cat "$RUNNER_TEMP/notes.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          gh release create "$VERSION" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "$VERSION" \
+            --notes-file "$RUNNER_TEMP/notes.md"

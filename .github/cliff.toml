@@ -1,0 +1,42 @@
+# git-cliff config: release notes from conventional commits (used by workflows/release.yml).
+# Preview locally: git cliff --config .github/cliff.toml --unreleased --tag v1.2.3
+
+[changelog]
+header = ""
+# The HTML comments only order the groups; striptags removes them from the output.
+body = """
+{% for group, commits in commits | group_by(attribute="group") %}
+### {{ group | striptags | trim }}
+{% for commit in commits %}
+- {% if commit.scope %}**{{ commit.scope }}:** {% endif %}\
+{% if commit.breaking %}**BREAKING** {% endif %}\
+{{ commit.message | upper_first }} ({{ commit.id | truncate(length=7, end="") }})\
+{% endfor %}
+{% endfor %}
+"""
+footer = ""
+trim = true
+
+[git]
+conventional_commits = true
+# Non-conventional commits are left out instead of failing the release.
+filter_unconventional = true
+split_commits = false
+protect_breaking_commits = true
+filter_commits = false
+tag_pattern = "v[0-9].*"
+sort_commits = "oldest"
+commit_parsers = [
+    { message = "^feat", group = "<!-- 00 -->Features" },
+    { message = "^fix", group = "<!-- 01 -->Bug fixes" },
+    { message = "^perf", group = "<!-- 02 -->Performance" },
+    { message = "^refactor", group = "<!-- 03 -->Refactoring" },
+    { message = "^docs", group = "<!-- 04 -->Documentation" },
+    { message = "^test", group = "<!-- 05 -->Tests" },
+    { message = "^build", group = "<!-- 06 -->Build" },
+    { message = "^ci", group = "<!-- 07 -->CI" },
+    { message = "^chore\\(deps", group = "<!-- 08 -->Dependencies" },
+    { message = "^chore\\(release\\)", skip = true },
+    { message = "^chore|^style", group = "<!-- 09 -->Other" },
+    { message = "^revert", group = "<!-- 10 -->Reverts" },
+]

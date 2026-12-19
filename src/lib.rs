@@ -202,8 +202,11 @@ fn parse_timescale_update(packet: &TradingViewPacket) -> Vec<Ohlc> {
 /// The payload is `[chart_session, {study_id: {"st": [{"i": index, "v":
 /// [bar_time, eps_gaap, eps_estimate, fiscal_period_end, release_date_ms,
 /// eps, revenue_estimate, revenue, flags]}, ...]}}]`. `1e100` marks a
-/// missing value. Rows without a release date are skipped.
-fn parse_earnings(packet: &TradingViewPacket, study_id: &str) -> Vec<Earnings> {
+/// missing value. Each report comes with its row index `i`, which a later
+/// packet uses to resend the row. Reports from before the loaded bars have
+/// negative indices, such as -1000127. Rows without an index or a release
+/// date are skipped.
+fn parse_earnings(packet: &TradingViewPacket, study_id: &str) -> Vec<(i64, Earnings)> {
     let rows = packet
         .data
         .as_ref()
@@ -221,9 +224,10 @@ fn parse_earnings(packet: &TradingViewPacket, study_id: &str) -> Vec<Earnings> {
 
     rows.into_iter()
         .flatten()
-        .filter_map(|item| item.get("v").and_then(|v| v.as_array()))
-        .filter_map(|row| {
-            Some(Earnings {
+        .filter_map(|item| {
+            let index = item.get("i")?.as_i64()?;
+            let row = item.get("v")?.as_array()?;
+            let report = Earnings {
                 release_date: whole_number(row.get(4))? / 1000,
                 fiscal_period_end: whole_number(row.get(3)).unwrap_or_default(),
                 eps: value(row, 5),
@@ -231,7 +235,8 @@ fn parse_earnings(packet: &TradingViewPacket, study_id: &str) -> Vec<Earnings> {
                 eps_gaap: value(row, 1),
                 revenue: value(row, 7),
                 revenue_estimate: value(row, 6),
-            })
+            };
+            Some((index, report))
         })
         .collect()
 }
@@ -1718,13 +1723,16 @@ mod tests {
 
     #[test]
     fn test_parse_earnings() {
-        // Rows as TradingView sent them for AAPL: a released report and the
-        // upcoming one, where 1e100 marks the values not known yet.
+        // Rows as TradingView sent them for AAPL: a report from before the
+        // loaded bars (negative index), a released report and the upcoming
+        // one, where 1e100 marks the values not known yet.
         let packet = TradingViewPacket {
             packet_type: "timescale_update".to_string(),
             data: Some(vec![
                 json!("cs_session"),
                 json!({"st1": {"st": [
+                    {"i": -1_000_127, "v": [759_542_400.0, 1e100, 1e100, 757_296_000.0,
+                                            759_542_400_000.0, 1e100, 1e100, 1e100, 0.0]},
                     {"i": 1472, "v": [1_793_629_800.0, 2.0991, 1.989_362, 1_790_726_400.0,
                                       1_793_577_600_000.0, 2.1, 113_404.175_215, 114_477.0, 22.0]},
                     {"i": 1536, "v": [1_801_751_400.0, 1e100, 2.899_135, 1_798_675_200.0,
@@ -1734,9 +1742,11 @@ mod tests {
         };
 
         let reports = parse_earnings(&packet, "st1");
-        assert_eq!(reports.len(), 2);
+        let indices: Vec<i64> = reports.iter().map(|(index, _)| *index).collect();
+        assert_eq!(indices, [-1_000_127, 1472, 1536]);
+        assert_eq!(reports[0].1.get_release_date(), 759_542_400);
 
-        let released = &reports[0];
+        let released = &reports[1].1;
         assert_eq!(released.get_release_date(), 1_793_577_600);
         assert_eq!(released.get_fiscal_period_end(), 1_790_726_400);
         assert_eq!(released.get_eps(), Some(2.1));
@@ -1746,7 +1756,7 @@ mod tests {
         assert_eq!(released.get_revenue_estimate(), Some(113_404.175_215));
         assert!(released.is_released());
 
-        let upcoming = &reports[1];
+        let upcoming = &reports[2].1;
         assert_eq!(upcoming.get_release_date(), 1_801_699_200);
         assert_eq!(upcoming.get_eps(), None);
         assert_eq!(upcoming.get_eps_gaap(), None);
@@ -1769,9 +1779,9 @@ mod tests {
             ]),
         };
 
-        assert_eq!(parse_earnings(&packet, "st1"), [] as [Earnings; 0]);
+        assert_eq!(parse_earnings(&packet, "st1"), []);
         assert_eq!(parse_earnings(&packet, "st2").len(), 1);
-        assert_eq!(parse_earnings(&packet, "st3"), [] as [Earnings; 0]);
+        assert_eq!(parse_earnings(&packet, "st3"), []);
     }
 
     #[test]

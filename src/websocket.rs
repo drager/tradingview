@@ -11,7 +11,7 @@ use regex::Regex;
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::hash::Hash;
 use std::str;
 use std::sync::Arc;
@@ -118,6 +118,22 @@ fn expired_sessions<S>(
         .filter(|(_, (_, deadline, _))| *deadline <= now)
         .map(|(chart_session, _)| chart_session.clone())
         .collect()
+}
+
+/// Fold the earnings study rows of `packet` into `reports`, keyed by row
+/// index. Rows arrive in `timescale_update` and later `du` packets, and a
+/// row sent again replaces the earlier copy, so updated values win.
+fn collect_earnings(packet: &TradingViewPacket, reports: &mut BTreeMap<i64, Earnings>) {
+    if packet.packet_type == "timescale_update" || packet.packet_type == "du" {
+        reports.extend(parse_earnings(packet, EARNINGS_STUDY_ID));
+    }
+}
+
+/// A symbol's earnings reports, oldest release first.
+fn finish_earnings(reports: BTreeMap<i64, Earnings>) -> Vec<Earnings> {
+    let mut reports: Vec<_> = reports.into_values().collect();
+    reports.sort_by_key(Earnings::get_release_date);
+    reports
 }
 
 /// `msg` as it may be logged: a `set_auth_token` frame carries the user's
@@ -478,19 +494,9 @@ impl WebSocketClient {
                     });
                     packets
                 },
-                |packet, reports: &mut Vec<Earnings>| {
-                    // Study rows arrive in `timescale_update` and later `du`
-                    // packets, keyed by the study id.
-                    if packet.packet_type == "timescale_update" || packet.packet_type == "du" {
-                        reports.extend(parse_earnings(packet, EARNINGS_STUDY_ID));
-                    }
-                },
+                collect_earnings,
                 "study_completed",
-                |mut reports| {
-                    reports.sort_by_key(super::Earnings::get_release_date);
-                    reports.dedup_by_key(|report| report.get_release_date());
-                    reports
-                },
+                finish_earnings,
             )
             .await;
 
@@ -930,6 +936,53 @@ mod tests {
         };
         assert_eq!(first_packet, &expected_packet);
         Ok(())
+    }
+
+    #[test]
+    fn test_earnings_keeps_the_latest_copy_of_each_row() {
+        let packet = |packet_type: &str, rows: Value| TradingViewPacket {
+            packet_type: packet_type.to_string(),
+            data: Some(vec![
+                Value::String("cs_session".to_string()),
+                serde_json::json!({ EARNINGS_STUDY_ID: { "st": rows } }),
+            ]),
+        };
+        let mut reports = BTreeMap::new();
+
+        // The first snapshot has the upcoming report with estimates only, and
+        // a second report released the same day.
+        collect_earnings(
+            &packet(
+                "timescale_update",
+                serde_json::json!([
+                    {"i": 1536, "v": [1_801_751_400.0, 1e100, 2.9, 1_798_675_200.0,
+                                      1_801_699_200_000.0, 1e100, 156_172.0, 1e100, 10.0]},
+                    {"i": 1537, "v": [1_801_751_400.0, 1.0, 1.1, 1_790_726_400.0,
+                                      1_801_699_200_000.0, 1.2, 100.0, 101.0, 10.0]},
+                ]),
+            ),
+            &mut reports,
+        );
+        // A later update resends row 1536 with the reported values.
+        collect_earnings(
+            &packet(
+                "du",
+                serde_json::json!([
+                    {"i": 1536, "v": [1_801_751_400.0, 3.0, 2.9, 1_798_675_200.0,
+                                      1_801_699_200_000.0, 3.1, 156_172.0, 157_000.0, 10.0]},
+                ]),
+            ),
+            &mut reports,
+        );
+
+        let reports = finish_earnings(reports);
+
+        assert_eq!(reports.len(), 2, "{reports:?}");
+        let updated = reports
+            .iter()
+            .find(|report| report.get_fiscal_period_end() == 1_798_675_200);
+        assert_eq!(updated.and_then(Earnings::get_eps), Some(3.1));
+        assert_eq!(updated.and_then(Earnings::get_revenue), Some(157_000.0));
     }
 
     #[test]

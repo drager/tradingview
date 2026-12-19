@@ -1,11 +1,11 @@
 use anyhow::anyhow;
 use either::Either;
-use futures::lock::Mutex;
-use futures::stream::SplitSink;
-use futures::stream::SplitStream;
 use futures::SinkExt;
 use futures::Stream;
 use futures::StreamExt;
+use futures::lock::Mutex;
+use futures::stream::SplitSink;
+use futures::stream::SplitStream;
 use rand::RngExt;
 use regex::Regex;
 use reqwest::Url;
@@ -17,17 +17,17 @@ use std::str;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpStream;
-use tokio::time::{sleep, timeout_at, Instant};
+use tokio::time::{Instant, sleep, timeout_at};
 use tokio_tungstenite::tungstenite;
+use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::handshake::client::Request;
 use tokio_tungstenite::tungstenite::http::{HeaderValue, StatusCode};
-use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 
 use crate::TickerSymbol;
 use crate::Timeframe;
-use crate::{parse_earnings, parse_timescale_update, Earnings, Ohlc, TradingViewError, User};
+use crate::{Earnings, Ohlc, TradingViewError, User, parse_earnings, parse_timescale_update};
 
 /// Handshake attempts (including the first) before giving up on HTTP 429.
 const CONNECT_MAX_ATTEMPTS: u32 = 5;
@@ -177,11 +177,10 @@ fn parse_ws_packet(data: &str) -> anyhow::Result<Vec<Either<TradingViewPacket, i
                         .as_mut()
                         .and_then(|p| p.get_mut(1))
                         .and_then(|v| v.get_mut("n"))
+                        && n_value.starts_with('=')
                     {
-                        if n_value.starts_with('=') {
-                            // Remove the leading `=`
-                            *n_value = n_value[1..].to_string();
-                        }
+                        // Remove the leading `=`
+                        *n_value = n_value[1..].to_string();
                     }
                     Some(Either::Left(packet))
                 }
@@ -881,14 +880,13 @@ impl WebSocketClient {
                     }
 
                     if let Some(data) = &tv_packet.data {
-                        if let Some(Value::Object(obj)) = data.get(1) {
-                            if let Some(Value::String(s)) = obj.get("s") {
-                                if s == "error" {
-                                    log::error!("Error in packet: {tv_packet:?}");
+                        if let Some(Value::Object(obj)) = data.get(1)
+                            && let Some(Value::String(s)) = obj.get("s")
+                            && s == "error"
+                        {
+                            log::error!("Error in packet: {tv_packet:?}");
 
-                                    return Err(anyhow::anyhow!("Error in packet: {tv_packet:?}"));
-                                }
-                            }
+                            return Err(anyhow::anyhow!("Error in packet: {tv_packet:?}"));
                         }
                     } else {
                         log::warn!("Packet missing expected data field: {tv_packet:?}");
@@ -1087,7 +1085,7 @@ mod tests {
     #[test]
     fn test_parse_ws_packet_missing_p_field() -> anyhow::Result<()> {
         let data = r#"~m~208~m~{"m":"qsd"}"#; // missing "p" field
-                                              // Parsing should not fail for missing fields
+        // Parsing should not fail for missing fields
         let parsed = parse_ws_packet(data)?;
 
         // Compare the first packet in parsed with the expected packet
@@ -1102,7 +1100,7 @@ mod tests {
     #[test]
     fn test_parse_ws_packet_missing_m_field() -> anyhow::Result<()> {
         let data = r#"~m~208~m~{"p":["xs_MNEYASv50aGa",{"n":"={\"currency-id\":\"USD\",\"symbol\":\"BITSTAMP:BTCUSD\"}","s":"ok","v":{"trade_loaded":true,"bid_size":0.39190755,"bid":27161.0,"ask_size":0.19131476,"ask":27162.0}}]}"#; // missing "m" field
-                                                                                                                                                                                                                                         // Parsing should not fail for missing fields
+        // Parsing should not fail for missing fields
         let parsed = parse_ws_packet(data)?;
 
         // Compare the first packet in parsed with the expected packet

@@ -1,15 +1,15 @@
 use chrono::serde::ts_seconds_option;
 use chrono::{DateTime, Utc};
 use chrono::{NaiveDate, TimeZone};
-use futures::lock::Mutex;
 use futures::Stream;
 use futures::StreamExt;
+use futures::lock::Mutex;
 use libreauth::oath::TOTPBuilder;
+use reqwest::StatusCode;
+use reqwest::Url;
 use reqwest::header::HeaderMap;
 use reqwest::header::HeaderValue;
 use reqwest::multipart;
-use reqwest::StatusCode;
-use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use serde::{Deserializer, Serializer};
 use serde_json::Value;
@@ -264,15 +264,14 @@ fn string_json_field<'a>(body: &'a str, key: &str) -> Option<&'a str> {
 /// The key is on every packet, so the currency needs no per-symbol state.
 fn parse_symbol_key(raw: &str) -> (String, Option<Currency>) {
     let body = raw.strip_prefix('=').unwrap_or(raw);
-    if body.starts_with('{') {
-        if let Ok(value) = serde_json::from_str::<Value>(body) {
-            if let Some(symbol) = value.get("symbol").and_then(|s| s.as_str()) {
-                let currency = value
-                    .get("currency-id")
-                    .and_then(|c| Currency::deserialize(c).ok());
-                return (symbol.to_string(), currency);
-            }
-        }
+    if body.starts_with('{')
+        && let Ok(value) = serde_json::from_str::<Value>(body)
+        && let Some(symbol) = value.get("symbol").and_then(|s| s.as_str())
+    {
+        let currency = value
+            .get("currency-id")
+            .and_then(|c| Currency::deserialize(c).ok());
+        return (symbol.to_string(), currency);
     }
     (body.to_string(), None)
 }
@@ -682,11 +681,7 @@ pub struct User {
 /// Stands in for a secret in `Debug` output. An empty value stays empty, so
 /// the output still shows whether it is set.
 fn hidden(secret: &str) -> &'static str {
-    if secret.is_empty() {
-        ""
-    } else {
-        "<hidden>"
-    }
+    if secret.is_empty() { "" } else { "<hidden>" }
 }
 
 impl fmt::Debug for User {
@@ -1573,65 +1568,65 @@ impl TradingView {
 
         let instrument_stream = async_stream::stream! {
             while yielded_tickers.len() < target_tickers.len() {
-                if let Some(Ok(tv_packet)) = data.next().await {
-                    if tv_packet.packet_type == "qsd" {
-                        for item in tv_packet.data.iter().flatten() {
-                            if item
-                                .as_object()
-                                .and_then(|o| o.get("s"))
-                                .and_then(|s| s.as_str())
-                                .unwrap_or_default()
-                                == "ok"
-                            {
-                                if let Some(ref data_vec) = tv_packet.data {
-                                    // Extract the ticker symbol (field "n") from data_vec[0]
-                                    if let Some(Value::String(ticker)) =
-                                        data_vec.get(1).and_then(|d| d.get("n").cloned())
+                if let Some(Ok(tv_packet)) = data.next().await
+                    && tv_packet.packet_type == "qsd"
+                {
+                    for item in tv_packet.data.iter().flatten() {
+                        if item
+                            .as_object()
+                            .and_then(|o| o.get("s"))
+                            .and_then(|s| s.as_str())
+                            .unwrap_or_default()
+                            == "ok"
+                        {
+                            if let Some(ref data_vec) = tv_packet.data {
+                                // Extract the ticker symbol (field "n") from data_vec[0]
+                                if let Some(Value::String(ticker)) =
+                                    data_vec.get(1).and_then(|d| d.get("n").cloned())
+                                {
+                                    // Extract the main instrument data (field "v") from data_vec[1]
+                                    if let Some(instrument_data) =
+                                        data_vec.get(1).and_then(|d| d.get("v").cloned())
                                     {
-                                        // Extract the main instrument data (field "v") from data_vec[1]
-                                        if let Some(instrument_data) =
-                                            data_vec.get(1).and_then(|d| d.get("v").cloned())
+                                        match serde_json::from_value::<Instrument>(instrument_data)
                                         {
-                                            match serde_json::from_value::<Instrument>(instrument_data)
-                                            {
-                                                Ok(mut instrument) => {
-                                                    // Manually set the ticker symbol after deserialization
-                                                    instrument.ticker_symbol = ticker.clone();
+                                            Ok(mut instrument) => {
+                                                // Manually set the ticker symbol after deserialization
+                                                instrument.ticker_symbol = ticker.clone();
 
-                                                    // Only yield if we haven't yielded this ticker yet
-                                                    if !yielded_tickers.contains(&ticker) {
-                                                        yield Ok(instrument);
+                                                // Only yield if we haven't yielded this ticker yet
+                                                if !yielded_tickers.contains(&ticker) {
+                                                    yield Ok(instrument);
 
-                                                        yielded_tickers.insert(ticker.clone());
+                                                    yielded_tickers.insert(ticker.clone());
 
-                                                        // Exit if we've yielded all requested tickers
-                                                        if yielded_tickers == target_tickers {
-                                                            break;
-                                                        }
-                                                    }
-                                                }
-                                                Err(e) => {
-                                                    log::debug!(
-                                                        "Failed to deserialize instrument data: {e}"
-                                                    );
-                                                    number_of_errors += 1;
-
-                                                    // Prevent websocket from getting stuck when
-                                                    // trying to deserialize invalid data.
-                                                    if number_of_errors > 20 {
-                                                        yield Err(anyhow::anyhow!(
-                                                            "Failed too many times. Giving up."
-                                                        ));
+                                                    // Exit if we've yielded all requested tickers
+                                                    if yielded_tickers == target_tickers {
                                                         break;
                                                     }
                                                 }
                                             }
+                                            Err(e) => {
+                                                log::debug!(
+                                                    "Failed to deserialize instrument data: {e}"
+                                                );
+                                                number_of_errors += 1;
+
+                                                // Prevent websocket from getting stuck when
+                                                // trying to deserialize invalid data.
+                                                if number_of_errors > 20 {
+                                                    yield Err(anyhow::anyhow!(
+                                                        "Failed too many times. Giving up."
+                                                    ));
+                                                    break;
+                                                }
+                                            }
                                         }
                                     }
-                                } else if let Some(Err(e)) = data.next().await {
-                                    yield Err(e);
-                                    break;
                                 }
+                            } else if let Some(Err(e)) = data.next().await {
+                                yield Err(e);
+                                break;
                             }
                         }
                     }

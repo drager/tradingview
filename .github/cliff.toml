@@ -6,9 +6,11 @@ header = ""
 # The HTML comments only order the groups; striptags removes them from the output.
 body = """
 {% for group, commits in commits | group_by(attribute="group") %}
-### {{ group | striptags | trim }}
+{% set name = group | striptags | trim %}\
+### {{ name }}
 {% for commit in commits %}
-- {% if commit.scope %}**{{ commit.scope }}:** {% endif %}\
+{# The Dependencies heading already says what the deps scope would. #}\
+- {% if commit.scope and name != "Dependencies" %}**{{ commit.scope }}:** {% endif %}\
 {% if commit.breaking %}**BREAKING** {% endif %}\
 {{ commit.message | upper_first }} ({{ commit.id | truncate(length=7, end="") }})\
 {% endfor %}
